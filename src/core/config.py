@@ -30,10 +30,40 @@ class Settings(BaseSettings):
     # Sécurité & exposition
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
     ENABLE_API_DOCS: bool | None = None
-    ADMIN_USERNAME: str = "admin"
-    ADMIN_PASSWORD: str = ""
     ADMIN_API_KEY: str = ""
-    PARTNER_API_KEY: str = ""
+
+    # Valeurs initiales de la politique de sécurité (modifiables par super_admin en DB)
+    SESSION_COOKIE_NAME: str = "lexbenin_session"
+    PENDING_COOKIE_NAME: str = "lexbenin_pending_2fa"
+    SESSION_TTL_MINUTES: int = 480
+    SESSION_REMEMBER_TTL_MINUTES: int = 10080
+    PENDING_2FA_TTL_MINUTES: int = 10
+    SESSION_COOKIE_SECURE: bool | None = None
+    SESSION_COOKIE_SAMESITE: Literal["lax", "strict", "none"] = "lax"
+    SESSION_COOKIE_DOMAIN: str | None = None
+    PASSWORD_MIN_LENGTH: int = 12
+    MAX_FAILED_LOGIN_ATTEMPTS: int = 5
+    LOGIN_LOCKOUT_MINUTES: int = 15
+    ADMIN_INVITE_TTL_MINUTES: int = 60
+    PASSWORD_RESET_TTL_MINUTES: int = 15
+    OTP_TTL_MINUTES: int = 10
+    RATE_LIMIT_AUTH_PER_MIN: int = 10
+    RATE_LIMIT_INVITE_PER_MIN: int = 10
+
+    # Amorçage sans mot de passe du tout premier super_admin (si la table users est vide)
+    BOOTSTRAP_ADMIN_EMAIL: str = ""
+    BOOTSTRAP_ADMIN_USERNAME: str = ""
+
+    # Messagerie SMTP (invitations, reset mot de passe, codes OTP 2FA)
+    FRONTEND_BASE_URL: str = "http://localhost:3000"
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = "noreply@lexbenin.bj"
+    SMTP_FROM_NAME: str = "LEXBENIN - Portail Institutionnel"
+    SMTP_USE_TLS: bool = True
+    SMTP_USE_SSL: bool = False
 
     # Base de données PostgreSQL
     POSTGRES_USER: str = "lexbenin"
@@ -94,6 +124,13 @@ class Settings(BaseSettings):
             return self.ENABLE_API_DOCS
         return self.ENVIRONMENT != "production"
 
+    @property
+    def cookie_secure(self) -> bool:
+        """Indique si les cookies de session doivent porter l'attribut Secure."""
+        if self.SESSION_COOKIE_SECURE is not None:
+            return self.SESSION_COOKIE_SECURE
+        return self.ENVIRONMENT == "production"
+
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":
         """Refuse de démarrer en production avec des secrets par défaut ou une config ouverte."""
@@ -108,12 +145,12 @@ class Settings(BaseSettings):
             problems.append("WHATSAPP_VERIFY_TOKEN par défaut")
         if DEFAULT_POSTGRES_PASSWORD in self.DATABASE_URL:
             problems.append("mot de passe PostgreSQL par défaut dans DATABASE_URL")
-        if not self.ADMIN_PASSWORD or len(self.ADMIN_PASSWORD) < 12:
-            problems.append("ADMIN_PASSWORD absent ou trop court (<12)")
-        if len(self.PARTNER_API_KEY) < 20:
-            problems.append("PARTNER_API_KEY absente ou trop courte (<20)")
         if "*" in self.get_cors_origins():
             problems.append("CORS_ORIGINS ne doit pas contenir '*'")
+        if self.SESSION_COOKIE_SAMESITE == "none" and not self.cookie_secure:
+            problems.append("SESSION_COOKIE_SAMESITE=none requiert SESSION_COOKIE_SECURE=true")
+        if self.PASSWORD_MIN_LENGTH < 8:
+            problems.append("PASSWORD_MIN_LENGTH ne peut pas être inférieur à 8")
         if problems:
             raise ValueError("Configuration production invalide : " + "; ".join(problems))
         return self

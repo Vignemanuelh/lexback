@@ -7,6 +7,7 @@ from src.core.database import Base
 # Import des entités pour la détection automatique par Alembic
 import src.domain.entities.law  # noqa: F401
 import src.domain.entities.interaction  # noqa: F401
+import src.domain.entities.user  # noqa: F401
 
 config = context.config
 settings = get_settings()

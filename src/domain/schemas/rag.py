@@ -69,6 +69,7 @@ class LegalQuestionResponse(BaseModel):
     """Réponse complète transmise au client Web ou au bot WhatsApp."""
 
     interaction_id: str
+    interaction_token: str | None = None
     statut_legal: LegalStatus
     articles_cites: list[str]
     explication_vulgarisee: str
@@ -83,6 +84,9 @@ class CitizenFeedbackRequest(BaseModel):
     """Signalement ou retour d'usager sur une réponse."""
 
     interaction_id: str
+    feedback_token: str | None = Field(
+        None, description="Jeton HMAC garantissant l'appartenance de l'interaction."
+    )
     rating: int = Field(..., ge=-1, le=1, description="1 pour satisfaisant, -1 pour insatisfaisant")
     comment: str | None = Field(
         None, max_length=1000, description="Précision ou signalement d'erreur"
@@ -93,6 +97,9 @@ class EscalationRequest(BaseModel):
     """Formulaire de mise en relation vers un juriste."""
 
     interaction_id: str | None = None
+    interaction_token: str | None = Field(
+        None, description="Jeton HMAC requis si interaction_id est renseigné."
+    )
     citizen_contact: str = Field(..., description="Numéro de téléphone ou email de l'usager")
     question_summary: str = Field(..., description="Résumé de la situation à clarifier")
     reason: str = Field("ZONE_GRISE", description="Raison de l'escalade")
@@ -112,7 +119,7 @@ class MultimodalQuestionResponse(LegalQuestionResponse):
 class EscalationUpdateRequest(BaseModel):
     """Mise à jour d'un dossier d'escalade par un juriste référent."""
 
-    status: str | None = Field(None, description="Nouveau statut : PENDING, IN_REVIEW, RESOLVED")
+    status: str | None = Field(None, description="Nouveau statut : PENDING, IN_REVIEW, RESOLVED, REJECTED")
     assigned_jurist: str | None = Field(None, description="Nom du juriste référent assigné")
     jurist_response: str | None = Field(None, description="Notes d'instruction ou avis formulé")
 
@@ -128,6 +135,7 @@ class EscalationItemResponse(BaseModel):
     reason: str
     status: str
     assigned_jurist: str | None = None
+    assigned_jurist_id: str | None = None
     jurist_response: str | None = None
     created_at: str
     resolved_at: str | None = None
@@ -135,15 +143,21 @@ class EscalationItemResponse(BaseModel):
 
 
 class PartnerMetricsResponse(BaseModel):
-    """Indicateurs d'audit et de performance juridique de la permanence conventionnée."""
+    """Indicateurs d'audit et de performance juridique calculés depuis la base de données."""
 
-    sla_average_hours: float = 4.25
-    monthly_requests: int = 47
-    accuracy_rate: float = 96.4
-    citation_verification_rate: float = 99.1
-    grey_zone_escalation_rate: float = 8.2
-    pending_audits_count: int = 12
+    total_escalations: int = 0
+    pending_escalations: int = 0
+    in_review_escalations: int = 0
+    resolved_escalations: int = 0
+    average_sla_hours: float = 0.0
+    sla_average_hours: float = 0.0
+    monthly_requests: int = 0
+    accuracy_rate: float = 100.0
+    citation_verification_rate: float = 100.0
+    grey_zone_escalation_rate: float = 0.0
+    pending_audits_count: int = 0
+    active_jurists_count: int = 0
     active_law_reference: str = "Loi N° 2017-20 consolidée"
-    total_indexed_articles: int = 646
+    total_indexed_articles: int = 0
     apdp_encrypted: bool = True
 

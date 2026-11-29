@@ -40,7 +40,7 @@ async def test_whatsapp_webhook_get_verification_forbidden():
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_webhook_post_always_returns_200():
+async def test_whatsapp_webhook_post_always_returns_200(monkeypatch):
     transport = ASGITransport(app=app)
     payload = {
         "object": "whatsapp_business_account",
@@ -60,12 +60,29 @@ async def test_whatsapp_webhook_post_always_returns_200():
             }],
         }],
     }
+    import hashlib
+    import hmac
+    import json
+
+    import src.presentation.api.v1.whatsapp_webhook as webhook_mod
+
+    secret = "test_meta_app_secret"
+    monkeypatch.setattr(webhook_mod.settings, "WHATSAPP_APP_SECRET", secret)
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     with patch(
         "src.presentation.api.v1.whatsapp_webhook._process_whatsapp_in_background",
         new_callable=AsyncMock,
     ) as mock_bg:
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            res = await ac.post("/api/v1/whatsapp/webhook", json=payload)
+            res = await ac.post(
+                "/api/v1/whatsapp/webhook",
+                content=raw_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Hub-Signature-256": f"sha256={sig}",
+                },
+            )
         assert res.status_code == 200
         assert res.json() == {"status": "ok"}
         mock_bg.assert_called_once()
@@ -275,3 +292,56 @@ async def test_process_whatsapp_interactive_button_escalation():
     assert "escalation_id" in result
     mock_session.add.assert_called_once()
     mock_sender.send_text_message.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_no_double_hash_consistency():
+    """Vérifie que user_hash n'est pas haché deux fois entre WhatsApp et AskLegalQuestionUseCase."""
+    from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
+    from src.core.security import pseudonymize_identifier
+
+    mock_gemini = MagicMock()
+    mock_search = MagicMock()
+    mock_search.search = AsyncMock(return_value=[])
+    mock_guardrail = MagicMock()
+    real_ask = AskLegalQuestionUseCase(
+        gemini_client=mock_gemini,
+        search_engine=mock_search,
+        guardrail=mock_guardrail,
+    )
+    mock_sender = MagicMock()
+    mock_sender.send_legal_response = AsyncMock(return_value={"status": "sent"})
+    use_case = ProcessWhatsAppMessageUseCase(
+        ask_use_case=real_ask,
+        whatsapp_sender=mock_sender,
+        transcriber=MagicMock(),
+        vision_analyzer=MagicMock(),
+    )
+
+    added_entities = []
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock(side_effect=lambda obj: added_entities.append(obj))
+    mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
+
+    phone = "22997112233"
+    expected_hash = pseudonymize_identifier(phone)
+    payload = {
+        "entry": [{
+            "changes": [{
+                "value": {
+                    "messages": [{
+                        "from": phone,
+                        "type": "text",
+                        "text": {"body": "Question test"},
+                    }]
+                }
+            }]
+        }]
+    }
+
+    res = await use_case.execute(session=mock_session, payload=payload)
+    assert res["user_hash"] == expected_hash
+    assert len(added_entities) == 1
+    assert added_entities[0].user_hash == expected_hash
+
