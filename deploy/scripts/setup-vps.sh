@@ -23,7 +23,13 @@ fi
 echo "==> [1/5] Installation Docker, Nginx, Certbot et Git..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git curl gnupg nginx certbot python3-certbot-nginx docker.io docker-compose-plugin ufw
+apt-get install -y -qq git curl gnupg nginx certbot python3-certbot-nginx ufw
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get install -y -qq docker.io
+fi
+if ! docker compose version >/dev/null 2>&1; then
+  apt-get install -y -qq docker-compose-plugin || apt-get install -y -qq docker-compose
+fi
 systemctl enable --now docker
 
 if id "$DEPLOY_USER" >/dev/null 2>&1; then
