@@ -77,6 +77,9 @@ services:
       REDIS_PORT: 6379
       REDIS_URL: redis://redis:6379/0
       CORS_ORIGINS: https://lexbenin.emmanuelhoudji.com
+      FRONTEND_BASE_URL: https://lexbenin.emmanuelhoudji.com
+      SESSION_COOKIE_SECURE: "true"
+      SESSION_COOKIE_SAMESITE: lax
       ENABLE_API_DOCS: "false"
       AUTO_INGEST_ON_STARTUP: "false"
     ports:
@@ -107,6 +110,7 @@ services:
       REDIS_PORT: 6379
       REDIS_URL: redis://redis:6379/0
       CORS_ORIGINS: https://lexbenin.emmanuelhoudji.com
+      FRONTEND_BASE_URL: https://lexbenin.emmanuelhoudji.com
     depends_on:
       redis:
         condition: service_healthy

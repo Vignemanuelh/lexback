@@ -75,20 +75,16 @@ for line in open(sys.argv[1], encoding="utf-8"):
         continue
     k, v = line.split("=", 1)
     data[k.strip()] = v.strip().strip("'\"")
-alphabet = string.ascii_letters + string.digits
 generated = {
     "SECRET_KEY": secrets.token_hex(32),
     "ADMIN_API_KEY": secrets.token_hex(24),
-    "PARTNER_API_KEY": secrets.token_hex(24),
-    "ADMIN_PASSWORD": "".join(secrets.choice(alphabet) for _ in range(24)),
-    "ADMIN_USERNAME": "admin",
 }
 for k, v in generated.items():
     if not data.get(k):
         data[k] = v
         print(f"[généré] {k}", file=sys.stderr)
-        if k in ("ADMIN_PASSWORD", "PARTNER_API_KEY", "ADMIN_API_KEY"):
-            print(f"         {k}={v}  (à noter maintenant, non réaffiché)", file=sys.stderr)
+        if k == "ADMIN_API_KEY":
+            print(f"         {k}={v}  (à noter pour CI/M2M si utilisé, non réaffiché)", file=sys.stderr)
 print(json.dumps(data))
 PY
   echo ">> Secrets écrits dans $SECRET_PATH. Supprimez maintenant le fichier source : shred -u '$file'"

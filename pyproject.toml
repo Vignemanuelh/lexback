@@ -26,6 +26,7 @@ dependencies = [
     "httpx>=0.28.1",
     "python-multipart>=0.0.20",
     "itsdangerous>=2.2.0",
+    "bcrypt>=4.2.0",
     "python-dotenv>=1.0.1",
     "structlog>=26.1.0",
 ]

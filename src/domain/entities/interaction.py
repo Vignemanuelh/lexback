@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.core.database import Base
+from src.core.security import utcnow_naive
 
 
 class CitizenInteraction(Base):
@@ -43,7 +44,7 @@ class CitizenInteraction(Base):
     user_feedback_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow, nullable=False, index=True
+        DateTime, default=utcnow_naive, nullable=False, index=True
     )
 
     escalations: Mapped[list["LegalEscalation"]] = relationship(
@@ -74,8 +75,18 @@ class LegalEscalation(Base):
         String(30), default="PENDING", nullable=False
     )  # PENDING, IN_REVIEW, RESOLVED
     assigned_jurist: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    assigned_jurist_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     jurist_response: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     interaction: Mapped[Optional["CitizenInteraction"]] = relationship(
