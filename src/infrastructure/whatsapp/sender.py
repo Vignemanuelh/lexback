@@ -28,10 +28,14 @@ class WhatsAppMessageSender:
         api_version: str | None = None,
         base_url: str | None = None,
     ):
-        self.access_token = access_token or settings.WHATSAPP_ACCESS_TOKEN
-        self.phone_number_id = phone_number_id or settings.WHATSAPP_PHONE_NUMBER_ID
-        self.api_version = api_version or settings.WHATSAPP_API_VERSION
-        self.base_url = base_url or settings.WHATSAPP_API_BASE_URL
+        self.access_token = (
+            settings.WHATSAPP_ACCESS_TOKEN if access_token is None else access_token
+        )
+        self.phone_number_id = (
+            settings.WHATSAPP_PHONE_NUMBER_ID if phone_number_id is None else phone_number_id
+        )
+        self.api_version = settings.WHATSAPP_API_VERSION if api_version is None else api_version
+        self.base_url = settings.WHATSAPP_API_BASE_URL if base_url is None else base_url
 
     @property
     def messages_endpoint(self) -> str:

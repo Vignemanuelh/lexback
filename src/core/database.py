@@ -67,6 +67,7 @@ async def init_db() -> None:
     """Initialise l'extension pgvector et synchronise les tables de la base de données."""
     import src.domain.entities.interaction  # noqa: F401
     import src.domain.entities.law  # noqa: F401
+    import src.domain.entities.user  # noqa: F401
 
     async with async_engine.begin() as conn:
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))

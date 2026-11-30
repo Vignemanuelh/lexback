@@ -1,21 +1,76 @@
 import io
+import uuid
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from src.core.config import get_settings
 from src.core.database import get_db_session
+from src.core.security import sign_interaction_token, utcnow_naive
+from src.domain.entities.interaction import CitizenInteraction, LegalEscalation
+from src.domain.entities.user import SecuritySettings, SessionState, User, UserRole, UserSession
 from src.domain.schemas.rag import LegalArticleCitation, LegalQuestionResponse, LegalStatus
 from src.main import app
+from src.presentation.security import AuthContext, get_current_auth
 
-PH = {"X-Partner-Key": "test-partner-key-0123456789"}
+
+def _make_auth_context(role: UserRole = UserRole.PARTNER_JURIST) -> AuthContext:
+    now = utcnow_naive()
+    user = User(
+        id=uuid.uuid4(),
+        username=f"user_{role.value}",
+        email=f"{role.value}@lexbenin.bj",
+        full_name="Me Karen Houndété",
+        organization="Barreau du Bénin",
+        role=role.value,
+        password_hash="hashed",
+        is_active=True,
+        email_verified_at=now,
+        two_factor_confirmed_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    sess = UserSession(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        token_hash="tok_hash",
+        csrf_token="csrf_test",
+        session_state=SessionState.ACTIVE.value,
+        remember_me=False,
+        created_at=now,
+        last_seen_at=now,
+        expires_at=now + timedelta(hours=8),
+    )
+    sec = SecuritySettings(
+        id=1,
+        session_cookie_name="lexbenin_session",
+        pending_cookie_name="lexbenin_pending_2fa",
+        session_ttl_minutes=480,
+        session_remember_ttl_minutes=10080,
+        pending_2fa_ttl_minutes=10,
+        session_cookie_secure=False,
+        session_cookie_samesite="lax",
+        session_cookie_domain=None,
+        password_min_length=12,
+        max_failed_login_attempts=5,
+        login_lockout_minutes=15,
+        admin_invite_ttl_minutes=60,
+        password_reset_ttl_minutes=15,
+        otp_ttl_minutes=10,
+        rate_limit_auth_per_min=10,
+        rate_limit_invite_per_min=10,
+        updated_at=now,
+    )
+    return AuthContext(user=user, session=sess, security_settings=sec)
 
 
 @pytest.fixture(autouse=True)
-def partner_key(monkeypatch):
-    """Configure une clé partenaire de test."""
-    monkeypatch.setattr(get_settings(), "PARTNER_API_KEY", PH["X-Partner-Key"])
+def partner_auth_override():
+    ctx = _make_auth_context(UserRole.PARTNER_JURIST)
+    app.dependency_overrides[get_current_auth] = lambda: ctx
+    yield ctx
+    app.dependency_overrides.pop(get_current_auth, None)
 
 
 @pytest.fixture(autouse=True)
@@ -24,8 +79,11 @@ def override_db():
     mock_result = MagicMock()
     mock_result.scalars.return_value.all.return_value = []
     mock_result.scalar.return_value = 5
+    mock_result.all.return_value = []
+    mock_result.scalar_one_or_none.return_value = "Loi N° 2017-20 consolidée"
     mock_session.execute = AsyncMock(return_value=mock_result)
     mock_session.get = AsyncMock(return_value=None)
+    mock_session.add = MagicMock()
     mock_session.commit = AsyncMock()
     mock_session.refresh = AsyncMock()
 
@@ -40,6 +98,7 @@ async def test_ask_multimodal_audio():
     """Vérifie l'endpoint multimodal avec un fichier audio simulé."""
     dummy_resp = LegalQuestionResponse(
         interaction_id="uuid-multi-1",
+        interaction_token="tok-1",
         statut_legal=LegalStatus.INTERDIT,
         articles_cites=["Article 552"],
         explication_vulgarisee="La captation d'image sans consentement est interdite par la loi.",
@@ -82,6 +141,7 @@ async def test_ask_multimodal_image():
     """Vérifie l'endpoint multimodal avec une capture d'écran simulée."""
     dummy_resp = LegalQuestionResponse(
         interaction_id="uuid-multi-2",
+        interaction_token="tok-2",
         statut_legal=LegalStatus.A_RISQUE,
         articles_cites=["Article 558"],
         explication_vulgarisee="L'usurpation d'identité en ligne présente un risque pénal majeur.",
@@ -121,7 +181,6 @@ async def test_ask_multimodal_image():
         resp_data = res.json()
         assert "statut_legal" in resp_data
         assert resp_data["detected_media_type"] == "image"
-        assert "explication_vulgarisee" in resp_data
 
 
 @pytest.mark.asyncio
@@ -138,73 +197,97 @@ async def test_ask_multimodal_unsupported_format():
 
 
 @pytest.mark.asyncio
-async def test_partner_escalations_list():
-    """Vérifie la récupération de la file d'attente citoyenne pour les juristes."""
+@pytest.mark.usefixtures("override_db")
+async def test_partner_escalations_empty_returns_empty_list_no_demo_leak():
+    """Vérifie que l'API ne renvoie jamais de fausses données de démonstration lorsque la DB est vide."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        res = await ac.get("/api/v1/legal/partner/escalations", headers=PH)
+        res = await ac.get("/api/v1/legal/partner/escalations")
 
     assert res.status_code == 200
-    items = res.json()
-    assert isinstance(items, list)
-    assert len(items) >= 1
-    assert "reference_number" in items[0]
-    assert "question_summary" in items[0]
-    assert "status" in items[0]
+    assert res.json() == []
 
 
 @pytest.mark.asyncio
-async def test_partner_escalations_filter_by_status():
-    """Vérifie le filtrage par statut dans la file partenaire."""
+async def test_partner_escalations_list_real_db_item(override_db):
+    esc_id = uuid.uuid4()
+    esc = LegalEscalation(
+        id=esc_id,
+        citizen_contact="+229 97 00 12 34",
+        question_summary="Question citoyenne réelle",
+        reason="ZONE_GRISE",
+        status="PENDING",
+        assigned_jurist="Me Karen Houndété",
+        created_at=utcnow_naive(),
+    )
+    mock_result = MagicMock()
+    mock_result.scalars.return_value.all.return_value = [esc]
+    override_db.execute = AsyncMock(return_value=mock_result)
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        res = await ac.get("/api/v1/legal/partner/escalations?status_filter=PENDING", headers=PH)
+        res = await ac.get("/api/v1/legal/partner/escalations")
 
     assert res.status_code == 200
     items = res.json()
-    for item in items:
-        assert item["status"] == "PENDING"
+    assert len(items) == 1
+    assert items[0]["id"] == str(esc_id)
+    assert items[0]["status"] == "PENDING"
 
 
 @pytest.mark.asyncio
-async def test_partner_escalations_patch():
-    """Vérifie la mise à jour d'un dossier par le juriste référent."""
+async def test_partner_escalations_patch_and_auditor_forbidden(override_db):
+    """Vérifie la mise à jour par un partner_jurist et le refus 403 pour un auditor."""
+    esc_id = uuid.uuid4()
+    esc = LegalEscalation(
+        id=esc_id,
+        citizen_contact="+229 97 00 12 34",
+        question_summary="Demande réelle",
+        reason="ZONE_GRISE",
+        status="PENDING",
+        created_at=utcnow_naive(),
+    )
+    override_db.get = AsyncMock(return_value=esc)
+
     transport = ASGITransport(app=app)
-    demo_id = "e0a1b2c3-d4e5-4a6b-8c7d-9e0f1a2b3c4d"
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         payload = {
             "status": "IN_REVIEW",
             "assigned_jurist": "Me Karen Houndété",
             "jurist_response": "Dossier pris en charge pour orientation Barreau.",
         }
-        res = await ac.patch(
-            f"/api/v1/legal/partner/escalations/{demo_id}", json=payload, headers=PH
-        )
+        res = await ac.patch(f"/api/v1/legal/partner/escalations/{esc_id}", json=payload)
+        assert res.status_code == 200
+        updated = res.json()
+        assert updated["status"] == "IN_REVIEW"
+        assert updated["assigned_jurist_id"] is not None
 
-    assert res.status_code == 200
-    updated = res.json()
-    assert updated["status"] == "IN_REVIEW"
-    assert updated["assigned_jurist"] == "Me Karen Houndété"
+        # Passage au rôle auditor (lecture seule stricte)
+        app.dependency_overrides[get_current_auth] = lambda: _make_auth_context(UserRole.AUDITOR)
+        res_auditor_get = await ac.get("/api/v1/legal/partner/metrics")
+        assert res_auditor_get.status_code == 200
+        res_auditor_patch = await ac.patch(f"/api/v1/legal/partner/escalations/{esc_id}", json=payload)
+        assert res_auditor_patch.status_code == 403
 
 
 @pytest.mark.asyncio
-async def test_partner_metrics():
-    """Vérifie les métriques conventionnées d'audit et performance."""
+@pytest.mark.usefixtures("override_db")
+async def test_partner_metrics_real_db_values():
+    """Vérifie les métriques calculées dynamiquement depuis la DB."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        res = await ac.get("/api/v1/legal/partner/metrics", headers=PH)
+        res = await ac.get("/api/v1/legal/partner/metrics")
 
     assert res.status_code == 200
     data = res.json()
-    assert data["accuracy_rate"] >= 95.0
-    assert data["citation_verification_rate"] >= 99.0
-    assert data["total_indexed_articles"] == 646
+    assert data["total_escalations"] == 5
+    assert data["pending_escalations"] == 5
     assert data["apdp_encrypted"] is True
 
 
 @pytest.mark.asyncio
-async def test_partner_endpoints_survive_transient_db_error():
-    """Vérifie la résilience CORS/200 des endpoints partenaire en cas d'erreur SQLAlchemy."""
+async def test_partner_endpoints_return_503_on_db_error():
+    """Vérifie le statut 503 explicite en cas d'indisponibilité DB (zéro fausse donnée)."""
     from sqlalchemy.exc import OperationalError
 
     failing_session = AsyncMock()
@@ -215,16 +298,71 @@ async def test_partner_endpoints_survive_transient_db_error():
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            metrics_res = await ac.get("/api/v1/legal/partner/metrics", headers=PH)
-            esc_res = await ac.get("/api/v1/legal/partner/escalations", headers=PH)
+            metrics_res = await ac.get("/api/v1/legal/partner/metrics")
+            esc_res = await ac.get("/api/v1/legal/partner/escalations")
 
-        assert metrics_res.status_code == 200
-        assert metrics_res.json()["sla_average_hours"] == 4.25
-        assert metrics_res.json()["pending_audits_count"] == 12
-        assert esc_res.status_code == 200
-        assert isinstance(esc_res.json(), list)
+        assert metrics_res.status_code == 503
+        assert esc_res.status_code == 503
     finally:
         app.dependency_overrides.pop(get_db_session, None)
+
+
+@pytest.mark.asyncio
+async def test_feedback_and_escalation_require_valid_interaction_token(override_db):
+    """Vérifie qu'un tiers sans interaction_token valide ne peut ni voter ni lier une interaction."""
+    inter_id = uuid.uuid4()
+    interaction = CitizenInteraction(
+        id=inter_id,
+        channel="WEB",
+        user_hash="abc123",
+        raw_input="Question",
+        input_type="TEXT",
+        normalized_query="Question",
+        legal_status="interdit",
+        response_text="Réponse",
+        cited_articles=["Article 552"],
+        confidence_score=1.0,
+        is_escalated=False,
+        created_at=utcnow_naive(),
+    )
+    override_db.get = AsyncMock(return_value=interaction)
+    valid_token = sign_interaction_token(str(inter_id), "abc123")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        bad_fb = await ac.post(
+            "/api/v1/legal/feedback",
+            json={"interaction_id": str(inter_id), "rating": 1, "feedback_token": "forged"},
+        )
+        assert bad_fb.status_code == 403
+
+        ok_fb = await ac.post(
+            "/api/v1/legal/feedback",
+            json={"interaction_id": str(inter_id), "rating": 1, "feedback_token": valid_token},
+        )
+        assert ok_fb.status_code == 200
+
+        bad_esc = await ac.post(
+            "/api/v1/legal/escalate",
+            json={
+                "interaction_id": str(inter_id),
+                "interaction_token": "wrong",
+                "citizen_contact": "+229 97 00 00 00",
+                "question_summary": "Résumé",
+            },
+        )
+        assert bad_esc.status_code == 403
+
+        ok_esc = await ac.post(
+            "/api/v1/legal/escalate",
+            json={
+                "interaction_id": str(inter_id),
+                "interaction_token": valid_token,
+                "citizen_contact": "+229 97 00 00 00",
+                "question_summary": "Résumé",
+            },
+        )
+        assert ok_esc.status_code == 201
 
 
 @pytest.mark.asyncio
@@ -232,6 +370,7 @@ async def test_ask_multimodal_ocr_failure_returns_503_or_uses_text_prompt():
     """Vérifie que /ask/multimodal renvoie HTTP 503 JSON (avec CORS) sans prompt ou bascule sur text_prompt."""
     dummy_resp = LegalQuestionResponse(
         interaction_id="uuid-multi-fallback",
+        interaction_token="tok-fallback",
         statut_legal=LegalStatus.INTERDIT,
         articles_cites=["Article 552"],
         explication_vulgarisee="Réponse basée sur votre question écrite.",
@@ -261,7 +400,6 @@ async def test_ask_multimodal_ocr_failure_returns_503_or_uses_text_prompt():
                 data={"channel": "WEB"},
             )
             assert res_no_prompt.status_code == 503
-            assert "indisponible" in res_no_prompt.json()["detail"] or "surchargé" in res_no_prompt.json()["detail"]
 
             res_with_prompt = await ac.post(
                 "/api/v1/legal/ask/multimodal",

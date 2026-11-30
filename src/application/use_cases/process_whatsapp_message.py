@@ -1,4 +1,3 @@
-import hashlib
 import inspect
 import logging
 import uuid
@@ -9,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
 from src.core.config import get_settings
+from src.core.security import pseudonymize_identifier
 from src.domain.entities.interaction import CitizenInteraction, LegalEscalation
 from src.domain.schemas.rag import LegalQuestionRequest
 from src.infrastructure.audio.synthesizer import SpeechSynthesizer
@@ -38,8 +38,8 @@ class ProcessWhatsAppMessageUseCase:
         self.synthesizer = synthesizer or SpeechSynthesizer()
 
     def hash_phone_number(self, phone_number: str) -> str:
-        """RG-JUR8 : Hachage SHA-256 irréversible de l'identifiant téléphonique usager."""
-        return hashlib.sha256(phone_number.encode("utf-8")).hexdigest()
+        """RG-JUR8 : Pseudonymisation HMAC-SHA256 irréversible de l'identifiant téléphonique."""
+        return pseudonymize_identifier(phone_number)
 
     async def execute(
         self,
@@ -199,7 +199,9 @@ class ProcessWhatsAppMessageUseCase:
             channel="WHATSAPP",
         )
         legal_response = await self.ask_use_case.execute(
-            session=session, request=legal_request
+            session=session,
+            request=legal_request,
+            prehashed_user_hash=user_hash,
         )
 
         # 3. Envoi de la réponse structurée à l'usager (texte enrichi avec boutons)

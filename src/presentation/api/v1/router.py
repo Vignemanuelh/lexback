@@ -5,20 +5,24 @@ import logging
 import os
 import tempfile
 import uuid
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from src.application.guardrails.citation_guardrail import CitationGuardrail
 from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
 from src.application.use_cases.ingest_law import IngestLawUseCase
 from src.core.database import get_db_session
+from src.core.security import utcnow_naive, verify_interaction_token
 from src.domain.entities.interaction import CitizenInteraction, LegalEscalation
+from src.domain.entities.law import LawVersion, LegalArticle
+from src.domain.entities.user import User, UserRole
 from src.domain.schemas.rag import (
     CitizenFeedbackRequest,
     EscalationItemResponse,
@@ -34,7 +38,7 @@ from src.infrastructure.llm.gemini_client import GeminiClient
 from src.infrastructure.observability.langfuse_tracer import get_langfuse_tracer
 from src.infrastructure.search.hybrid_search import HybridSearchEngine
 from src.infrastructure.vision.analyzer import VisionAnalyzer
-from src.presentation.security import require_admin_api_key, require_partner_api_key
+from src.presentation.security import AuthContext, require_corpus_admin, require_roles
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +317,14 @@ async def submit_feedback(
     if not interaction:
         raise HTTPException(status_code=404, detail="Interaction non trouvée.")
 
+    if not verify_interaction_token(
+        str(interaction.id), interaction.user_hash, request.feedback_token
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Jeton de session citoyenne manquant ou invalide pour cette interaction.",
+        )
+
     interaction.user_feedback_rating = request.rating
     interaction.user_feedback_comment = request.comment
     await session.commit()
@@ -345,11 +357,23 @@ async def create_escalation(
     )
     if request.interaction_id:
         try:
-            escalation.interaction_id = uuid.UUID(request.interaction_id)
+            interaction_uuid = uuid.UUID(request.interaction_id)
         except ValueError as err:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="ID d'interaction invalide."
             ) from err
+
+        interaction = await session.get(CitizenInteraction, interaction_uuid)
+        if not interaction:
+            raise HTTPException(status_code=404, detail="Interaction associée introuvable.")
+        if not verify_interaction_token(
+            str(interaction.id), interaction.user_hash, request.interaction_token
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Jeton de session citoyenne invalide pour lier cette interaction.",
+            )
+        escalation.interaction_id = interaction_uuid
 
     session.add(escalation)
     await session.commit()
@@ -362,77 +386,33 @@ async def create_escalation(
     }
 
 
-DEMO_ESCALATIONS: list[dict[str, Any]] = [
-    {
-        "id": "e0a1b2c3-d4e5-4a6b-8c7d-9e0f1a2b3c4d",
-        "reference_number": "#BEN-2026-0842",
-        "citizen_contact": "+229 97 00 12 34",
-        "question_summary": "Atteinte à l'image & Trucage IA (Deepfake WhatsApp) menaçant un élève.",
-        "reason": "ZONE_GRISE",
-        "status": "PENDING",
-        "assigned_jurist": "Me Karen Houndété",
-        "jurist_response": None,
-        "created_at": "2026-11-09T14:15:00Z",
-        "resolved_at": None,
-        "interaction_context": {
-            "statut_legal": "à risque",
-            "articles_cites": ["Article 552", "Article 558"],
-            "explication_vulgarisee": "Le montage ou la diffusion d'images truquées sans consentement constitue un délit sévèrement puni.",
-        },
-    },
-    {
-        "id": "f1b2c3d4-e5f6-4b7c-9d8e-0f1a2b3c4d5e",
-        "reference_number": "#BEN-2026-0839",
-        "citizen_contact": "+229 95 11 22 33",
-        "question_summary": "Usurpation d'identité et extorsion de fonds via compte Mobile Money piraté.",
-        "reason": "ZONE_GRISE",
-        "status": "IN_REVIEW",
-        "assigned_jurist": "Me Karen Houndété",
-        "jurist_response": "Prise en charge effectuée. Dossier en cours d'instruction avec l'OCRC.",
-        "created_at": "2026-11-09T11:30:00Z",
-        "resolved_at": None,
-        "interaction_context": {
-            "statut_legal": "interdit",
-            "articles_cites": ["Article 558", "Article 570"],
-            "explication_vulgarisee": "L'usurpation d'identité pour extorquer des fonds constitue une infraction criminelle.",
-        },
-    },
-    {
-        "id": "a2b3c4d5-e6f7-4c8d-0e1f-1a2b3c4d5e6f",
-        "reference_number": "#BEN-2026-0798",
-        "citizen_contact": "citoyen@lexbenin.bj",
-        "question_summary": "Refus de suppression de données nominatives par une plateforme marchande après demande écrite.",
-        "reason": "DEMANDE_USAGER",
-        "status": "RESOLVED",
-        "assigned_jurist": "Clinique Juridique UAC",
-        "jurist_response": "Mise en demeure rédigée selon l'Article 384 du Code du numérique. Données effacées avec succès.",
-        "created_at": "2026-11-08T09:20:00Z",
-        "resolved_at": "2026-11-08T15:45:00Z",
-        "interaction_context": {
-            "statut_legal": "autorisé",
-            "articles_cites": ["Article 384"],
-            "explication_vulgarisee": "Le droit à l'effacement est garanti par l'APDP.",
-        },
-    },
-]
-
-
 @router.get(
     "/partner/escalations",
     response_model=list[EscalationItemResponse],
-    summary="Liste des demandes d'escalade pour les juristes référents",
+    summary="Liste des demandes d'escalade pour les juristes référents et auditeurs",
     tags=["Espace Partenaire Juridique"],
-    dependencies=[Depends(require_partner_api_key)],
 )
 async def list_partner_escalations(
     status_filter: str | None = None,
     search: str | None = None,
+    _auth: AuthContext = Depends(
+        require_roles(
+            UserRole.AUDITOR,
+            UserRole.PARTNER_JURIST,
+            UserRole.ADMIN,
+            UserRole.SUPER_ADMIN,
+        )
+    ),
     session: AsyncSession = Depends(get_db_session),
 ):
-    stmt = select(LegalEscalation).order_by(LegalEscalation.created_at.desc())
+    stmt = (
+        select(LegalEscalation)
+        .options(selectinload(LegalEscalation.interaction))
+        .order_by(LegalEscalation.created_at.desc())
+    )
     if status_filter and status_filter.upper() != "ALL":
         stmt = stmt.where(LegalEscalation.status == status_filter.upper())
-    if search:
+    if search and search.strip():
         s = f"%{search.strip()}%"
         stmt = stmt.where(
             or_(
@@ -445,25 +425,13 @@ async def list_partner_escalations(
         result = await session.execute(stmt)
         items = list(result.scalars().all())
     except (SQLAlchemyError, OSError) as exc:
-        logger.warning("Erreur DB lors du chargement des escalades partenaire : %s", exc)
-        items = []
+        logger.error("Erreur DB lors du chargement des escalades partenaire : %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Base de données momentanément indisponible.",
+        ) from exc
 
-    if not items:
-        filtered = DEMO_ESCALATIONS
-        if status_filter and status_filter.upper() != "ALL":
-            filtered = [d for d in filtered if d["status"] == status_filter.upper()]
-        if search:
-            q = search.lower()
-            filtered = [
-                d
-                for d in filtered
-                if q in d["citizen_contact"].lower()
-                or q in d["question_summary"].lower()
-                or q in d["reference_number"].lower()
-            ]
-        return [EscalationItemResponse(**d) for d in filtered]
-
-    output = []
+    output: list[EscalationItemResponse] = []
     for esc in items:
         ref_num = f"#BEN-2026-{str(esc.id)[:4].upper()}"
         interaction_ctx = None
@@ -483,6 +451,7 @@ async def list_partner_escalations(
                 reason=esc.reason,
                 status=esc.status,
                 assigned_jurist=esc.assigned_jurist,
+                assigned_jurist_id=str(esc.assigned_jurist_id) if esc.assigned_jurist_id else None,
                 jurist_response=esc.jurist_response,
                 created_at=esc.created_at.isoformat() if esc.created_at else "",
                 resolved_at=esc.resolved_at.isoformat() if esc.resolved_at else None,
@@ -495,93 +464,244 @@ async def list_partner_escalations(
 @router.patch(
     "/partner/escalations/{escalation_id}",
     response_model=EscalationItemResponse,
-    summary="Mise à jour d'un dossier d'escalade par le juriste référent",
+    summary="Mise à jour d'un dossier d'escalade par le juriste référent (interdit aux auditeurs)",
     tags=["Espace Partenaire Juridique"],
-    dependencies=[Depends(require_partner_api_key)],
 )
 async def update_partner_escalation(
     escalation_id: str,
     update_data: EscalationUpdateRequest,
+    auth: AuthContext = Depends(
+        require_roles(
+            UserRole.PARTNER_JURIST,
+            UserRole.ADMIN,
+            UserRole.SUPER_ADMIN,
+        )
+    ),
     session: AsyncSession = Depends(get_db_session),
 ):
-    esc = None
-    with contextlib.suppress(ValueError):
+    try:
         parsed_uuid = uuid.UUID(escalation_id)
-        esc = await session.get(LegalEscalation, parsed_uuid)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Identifiant d'escalade invalide.",
+        ) from err
 
-    if esc:
-        if update_data.status:
-            esc.status = update_data.status.upper()
-            if esc.status == "RESOLVED":
-                from datetime import UTC, datetime
-
-                esc.resolved_at = datetime.now(UTC)
-        if update_data.assigned_jurist is not None:
-            esc.assigned_jurist = update_data.assigned_jurist
-        if update_data.jurist_response is not None:
-            esc.jurist_response = update_data.jurist_response
-
-        await session.commit()
-        await session.refresh(esc)
-
-        ref_num = f"#BEN-2026-{str(esc.id)[:4].upper()}"
-        return EscalationItemResponse(
-            id=str(esc.id),
-            interaction_id=str(esc.interaction_id) if esc.interaction_id else None,
-            reference_number=ref_num,
-            citizen_contact=esc.citizen_contact,
-            question_summary=esc.question_summary,
-            reason=esc.reason,
-            status=esc.status,
-            assigned_jurist=esc.assigned_jurist,
-            jurist_response=esc.jurist_response,
-            created_at=esc.created_at.isoformat() if esc.created_at else "",
-            resolved_at=esc.resolved_at.isoformat() if esc.resolved_at else None,
+    esc = await session.get(LegalEscalation, parsed_uuid)
+    if esc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Dossier d'escalade introuvable.",
         )
 
-    for d in DEMO_ESCALATIONS:
-        if d["id"] == escalation_id or d["reference_number"] == escalation_id:
-            if update_data.status:
-                d["status"] = update_data.status.upper()
-            if update_data.assigned_jurist is not None:
-                d["assigned_jurist"] = update_data.assigned_jurist
-            if update_data.jurist_response is not None:
-                d["jurist_response"] = update_data.jurist_response
-            return EscalationItemResponse(**d)
+    allowed_statuses = {"PENDING", "IN_REVIEW", "RESOLVED", "REJECTED"}
+    if update_data.status:
+        next_status = update_data.status.upper()
+        if next_status not in allowed_statuses:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Statut d'escalade invalide.",
+            )
+        esc.status = next_status
+        if next_status == "RESOLVED":
+            esc.resolved_at = utcnow_naive()
+        elif next_status in ("PENDING", "IN_REVIEW"):
+            esc.resolved_at = None
 
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Dossier d'escalade introuvable.",
+    esc.updated_by_user_id = auth.user.id
+    if update_data.assigned_jurist is not None:
+        esc.assigned_jurist = update_data.assigned_jurist.strip() or None
+        esc.assigned_jurist_id = auth.user.id
+    elif esc.assigned_jurist_id is None:
+        esc.assigned_jurist_id = auth.user.id
+        if not esc.assigned_jurist:
+            esc.assigned_jurist = auth.user.full_name or auth.user.username
+
+    if update_data.jurist_response is not None:
+        esc.jurist_response = update_data.jurist_response
+
+    await session.commit()
+    await session.refresh(esc)
+
+    ref_num = f"#BEN-2026-{str(esc.id)[:4].upper()}"
+    return EscalationItemResponse(
+        id=str(esc.id),
+        interaction_id=str(esc.interaction_id) if esc.interaction_id else None,
+        reference_number=ref_num,
+        citizen_contact=esc.citizen_contact,
+        question_summary=esc.question_summary,
+        reason=esc.reason,
+        status=esc.status,
+        assigned_jurist=esc.assigned_jurist,
+        assigned_jurist_id=str(esc.assigned_jurist_id) if esc.assigned_jurist_id else None,
+        jurist_response=esc.jurist_response,
+        created_at=esc.created_at.isoformat() if esc.created_at else "",
+        resolved_at=esc.resolved_at.isoformat() if esc.resolved_at else None,
     )
 
 
 @router.get(
     "/partner/metrics",
     response_model=PartnerMetricsResponse,
-    summary="Indicateurs conventionnés d'audit et de performance juridique",
+    summary="Indicateurs réels d'audit et de performance juridique",
     tags=["Espace Partenaire Juridique"],
-    dependencies=[Depends(require_partner_api_key)],
 )
 async def get_partner_metrics(
+    _auth: AuthContext = Depends(
+        require_roles(
+            UserRole.AUDITOR,
+            UserRole.PARTNER_JURIST,
+            UserRole.ADMIN,
+            UserRole.SUPER_ADMIN,
+        )
+    ),
     session: AsyncSession = Depends(get_db_session),
 ):
-    stmt_pending = select(func.count(LegalEscalation.id)).where(LegalEscalation.status == "PENDING")
+    now = utcnow_naive()
+    thirty_days_ago = now - timedelta(days=30)
+
     try:
-        res_pending = await session.execute(stmt_pending)
-        pending_count = res_pending.scalar() or 0
+        total_esc = int((await session.execute(select(func.count(LegalEscalation.id)))).scalar() or 0)
+        pending_esc = int(
+            (
+                await session.execute(
+                    select(func.count(LegalEscalation.id)).where(LegalEscalation.status == "PENDING")
+                )
+            ).scalar()
+            or 0
+        )
+        in_review_esc = int(
+            (
+                await session.execute(
+                    select(func.count(LegalEscalation.id)).where(LegalEscalation.status == "IN_REVIEW")
+                )
+            ).scalar()
+            or 0
+        )
+        resolved_esc = int(
+            (
+                await session.execute(
+                    select(func.count(LegalEscalation.id)).where(LegalEscalation.status == "RESOLVED")
+                )
+            ).scalar()
+            or 0
+        )
+
+        resolved_rows_res = await session.execute(
+            select(LegalEscalation.created_at, LegalEscalation.resolved_at).where(
+                LegalEscalation.status == "RESOLVED",
+                LegalEscalation.resolved_at.is_not(None),
+            )
+        )
+        resolved_rows = list(resolved_rows_res.all())
+        durations_hours = [
+            max(0.0, (row[1] - row[0]).total_seconds() / 3600.0)
+            for row in resolved_rows
+            if isinstance(row, tuple) and len(row) == 2 and row[0] and row[1]
+        ]
+        avg_sla = round(sum(durations_hours) / len(durations_hours), 2) if durations_hours else 0.0
+
+        monthly_req = int(
+            (
+                await session.execute(
+                    select(func.count(CitizenInteraction.id)).where(
+                        CitizenInteraction.created_at >= thirty_days_ago
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        total_interactions = int(
+            (await session.execute(select(func.count(CitizenInteraction.id)))).scalar() or 0
+        )
+        escalated_interactions = int(
+            (
+                await session.execute(
+                    select(func.count(CitizenInteraction.id)).where(
+                        CitizenInteraction.is_escalated.is_(True)
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        verified_interactions = int(
+            (
+                await session.execute(
+                    select(func.count(CitizenInteraction.id)).where(
+                        CitizenInteraction.confidence_score >= 0.9
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        total_articles = int(
+            (
+                await session.execute(
+                    select(func.count(LegalArticle.id)).where(LegalArticle.is_in_force.is_(True))
+                )
+            ).scalar()
+            or 0
+        )
+        active_jurists = int(
+            (
+                await session.execute(
+                    select(func.count(User.id)).where(
+                        User.is_active.is_(True),
+                        User.email_verified_at.is_not(None),
+                        User.role.in_(
+                            [
+                                UserRole.PARTNER_JURIST.value,
+                                UserRole.ADMIN.value,
+                                UserRole.SUPER_ADMIN.value,
+                            ]
+                        ),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        law_ref_raw = (
+            await session.execute(
+                select(LawVersion.official_reference)
+                .where(LawVersion.is_active.is_(True))
+                .order_by(LawVersion.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
     except (SQLAlchemyError, OSError) as exc:
-        logger.warning("Erreur DB lors du chargement des métriques partenaire : %s", exc)
-        pending_count = 0
+        logger.error("Erreur DB lors du chargement des métriques partenaire : %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Base de données momentanément indisponible.",
+        ) from exc
+
+    grey_rate = (
+        round((escalated_interactions / total_interactions) * 100.0, 1)
+        if total_interactions > 0
+        else 0.0
+    )
+    citation_rate = (
+        round((verified_interactions / total_interactions) * 100.0, 1)
+        if total_interactions > 0
+        else 100.0
+    )
+    law_reference = law_ref_raw if isinstance(law_ref_raw, str) else "Loi N° 2017-20 consolidée"
 
     return PartnerMetricsResponse(
-        sla_average_hours=4.25,
-        monthly_requests=47,
-        accuracy_rate=96.4,
-        citation_verification_rate=99.1,
-        grey_zone_escalation_rate=8.2,
-        pending_audits_count=pending_count or 12,
-        active_law_reference="Loi N° 2017-20 consolidée",
-        total_indexed_articles=646,
+        total_escalations=total_esc,
+        pending_escalations=pending_esc,
+        in_review_escalations=in_review_esc,
+        resolved_escalations=resolved_esc,
+        average_sla_hours=avg_sla,
+        sla_average_hours=avg_sla,
+        monthly_requests=monthly_req,
+        accuracy_rate=citation_rate,
+        citation_verification_rate=citation_rate,
+        grey_zone_escalation_rate=grey_rate,
+        pending_audits_count=pending_esc,
+        active_jurists_count=active_jurists,
+        active_law_reference=law_reference,
+        total_indexed_articles=total_articles,
         apdp_encrypted=True,
     )
 
@@ -683,7 +803,7 @@ async def get_faq():
     "/admin/corpus/upload",
     summary="Charger ou mettre à jour un corpus de loi (format JSON structuré)",
     tags=["Administration Corpus"],
-    dependencies=[Depends(require_admin_api_key)],
+    dependencies=[Depends(require_corpus_admin)],
 )
 async def upload_corpus(
     file: UploadFile = File(...),

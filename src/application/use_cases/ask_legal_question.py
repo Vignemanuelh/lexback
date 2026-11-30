@@ -1,11 +1,12 @@
-import hashlib
 import logging
+import uuid
 
 from langfuse import observe
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.application.guardrails.citation_guardrail import CitationGuardrail
 from src.core.config import get_settings
+from src.core.security import pseudonymize_identifier, sign_interaction_token
 from src.domain.entities.interaction import CitizenInteraction
 from src.domain.schemas.rag import (
     LegalArticleCitation,
@@ -51,15 +52,14 @@ class AskLegalQuestionUseCase:
         self.tracer = tracer or get_langfuse_tracer()
 
     def _hash_user_id(self, user_id: str | None) -> str:
-        if not user_id:
-            return "anonymous"
-        return hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+        return pseudonymize_identifier(user_id)
 
     @observe(name="ask_legal_question")
     async def execute(
         self,
         session: AsyncSession,
         request: LegalQuestionRequest,
+        prehashed_user_hash: str | None = None,
     ) -> LegalQuestionResponse:
         """Exécute l'orchestration de bout en bout."""
 
@@ -172,9 +172,12 @@ Rédige ta réponse structurée en respectant scrupuleusement les règles et le 
             is_valid = guard_check.is_valid
 
         # 5. Enregistrement de l'interaction en base PostgreSQL
+        resolved_user_hash = prehashed_user_hash or self._hash_user_id(request.user_id)
+        interaction_uuid = uuid.uuid4()
         interaction = CitizenInteraction(
+            id=interaction_uuid,
             channel=request.channel,
-            user_hash=self._hash_user_id(request.user_id),
+            user_hash=resolved_user_hash,
             raw_input=request.question,
             input_type="TEXT",
             normalized_query=request.question,
@@ -188,8 +191,10 @@ Rédige ta réponse structurée en respectant scrupuleusement les règles et le 
         await session.commit()
         await session.refresh(interaction)
 
+        resolved_id = str(interaction.id or interaction_uuid)
         return LegalQuestionResponse(
-            interaction_id=str(interaction.id),
+            interaction_id=resolved_id,
+            interaction_token=sign_interaction_token(resolved_id, resolved_user_hash),
             statut_legal=schema_resp.statut_legal,
             articles_cites=schema_resp.articles_cites,
             explication_vulgarisee=schema_resp.explication_vulgarisee,
