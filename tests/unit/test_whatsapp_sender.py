@@ -82,7 +82,7 @@ async def test_send_legal_response_and_interactive_buttons():
 
 @pytest.mark.asyncio
 async def test_get_media_url_simulated_and_api():
-    sender_sim = WhatsAppMessageSender(access_token="", phone_number_id="")
+    sender_sim = WhatsAppMessageSender(access_token="", phone_number_id="", api_version="v21.0")
     url = await sender_sim.get_media_url("med_123")
     assert url == "https://graph.facebook.com/v21.0/med_123/download_simulated"
 
