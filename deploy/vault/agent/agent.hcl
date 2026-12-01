@@ -27,6 +27,6 @@ auto_auth {
 template {
   source      = "/vault/agent/backend.env.ctmpl"
   destination = "/vault/secrets/backend.env"
-  perms       = "0644"
+  perms       = "0640"
   error_on_missing_key = true
 }
