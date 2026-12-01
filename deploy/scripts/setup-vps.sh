@@ -3,7 +3,7 @@
 #
 # Prérequis avant exécution :
 #   1. Les DNS lexbenin.emmanuelhoudji.com et apilexbenin.emmanuelhoudji.com pointent vers ce VPS.
-#   2. Ce script est lancé avec sudo (ou en root) depuis /opt/lexback ou n'importe où.
+#   2. Ce script est lancé avec sudo (ou en root) depuis /opt/lexbenin/prod/lexback ou n'importe où.
 #
 # Variables optionnelles :
 #   DEPLOY_USER=ubuntu ADMIN_IP=1.2.3.4 CERTBOT_EMAIL=moi@domaine.com sudo -E bash setup-vps.sh
@@ -42,18 +42,18 @@ ufw allow 80/tcp >/dev/null
 ufw allow 443/tcp >/dev/null
 ufw --force enable
 
-echo "==> [3/5] Préparation des répertoires /opt/lexback et /opt/lexfront..."
-mkdir -p /opt/lexback /opt/lexfront /var/www/certbot
-chown -R "$DEPLOY_USER:$DEPLOY_USER" /opt/lexback /opt/lexfront
+echo "==> [3/5] Préparation des répertoires /opt/lexbenin/prod/lexback et /opt/lexbenin/prod/lexfront..."
+mkdir -p /opt/lexbenin/prod/lexback /opt/lexbenin/prod/lexfront /var/www/certbot
+chown -R "$DEPLOY_USER:$DEPLOY_USER" /opt/lexbenin/prod/lexback /opt/lexbenin/prod/lexfront
 
 # Initialisation .images.env si les dépôts sont déjà clonés
-[[ -f /opt/lexback/deploy/images.env.example && ! -f /opt/lexback/.images.env ]] && \
-  cp /opt/lexback/deploy/images.env.example /opt/lexback/.images.env && \
-  chown "$DEPLOY_USER:$DEPLOY_USER" /opt/lexback/.images.env
+[[ -f /opt/lexbenin/prod/lexback/deploy/images.env.example && ! -f /opt/lexbenin/prod/lexback/.images.env ]] && \
+  cp /opt/lexbenin/prod/lexback/deploy/images.env.example /opt/lexbenin/prod/lexback/.images.env && \
+  chown "$DEPLOY_USER:$DEPLOY_USER" /opt/lexbenin/prod/lexback/.images.env
 
-[[ -f /opt/lexfront/deploy/images.env.example && ! -f /opt/lexfront/.images.env ]] && \
-  cp /opt/lexfront/deploy/images.env.example /opt/lexfront/.images.env && \
-  chown "$DEPLOY_USER:$DEPLOY_USER" /opt/lexfront/.images.env
+[[ -f /opt/lexbenin/prod/lexfront/deploy/images.env.example && ! -f /opt/lexbenin/prod/lexfront/.images.env ]] && \
+  cp /opt/lexbenin/prod/lexfront/deploy/images.env.example /opt/lexbenin/prod/lexfront/.images.env && \
+  chown "$DEPLOY_USER:$DEPLOY_USER" /opt/lexbenin/prod/lexfront/.images.env
 
 echo "==> [4/5] Certificats SSL (Let's Encrypt)..."
 systemctl stop nginx || true
@@ -69,8 +69,8 @@ for domain in "$DOMAIN_FRONT" "$DOMAIN_API"; do
 done
 
 echo "==> [5/5] Activation des configurations Nginx..."
-if [[ -f /opt/lexback/deploy/nginx/lexbenin-api.conf ]]; then
-  cp /opt/lexback/deploy/nginx/lexbenin-api.conf /etc/nginx/sites-available/lexbenin-api.conf
+if [[ -f /opt/lexbenin/prod/lexback/deploy/nginx/lexbenin-api.conf ]]; then
+  cp /opt/lexbenin/prod/lexback/deploy/nginx/lexbenin-api.conf /etc/nginx/sites-available/lexbenin-api.conf
   if [[ -n "$ADMIN_IP" ]]; then
     sed -i "s|# allow 203.0.113.10;|allow ${ADMIN_IP};|; s|# deny  all;|deny  all;|" \
       /etc/nginx/sites-available/lexbenin-api.conf
@@ -78,8 +78,8 @@ if [[ -f /opt/lexback/deploy/nginx/lexbenin-api.conf ]]; then
   ln -sf /etc/nginx/sites-available/lexbenin-api.conf /etc/nginx/sites-enabled/lexbenin-api.conf
 fi
 
-if [[ -f /opt/lexfront/deploy/nginx/lexbenin-front.conf ]]; then
-  cp /opt/lexfront/deploy/nginx/lexbenin-front.conf /etc/nginx/sites-available/lexbenin-front.conf
+if [[ -f /opt/lexbenin/prod/lexfront/deploy/nginx/lexbenin-front.conf ]]; then
+  cp /opt/lexbenin/prod/lexfront/deploy/nginx/lexbenin-front.conf /etc/nginx/sites-available/lexbenin-front.conf
   ln -sf /etc/nginx/sites-available/lexbenin-front.conf /etc/nginx/sites-enabled/lexbenin-front.conf
 fi
 
@@ -91,5 +91,5 @@ echo ""
 echo "✅ VPS prêt !"
 echo "   Prochaines étapes :"
 echo "   1. Déconnectez/reconnectez SSH pour activer le groupe docker sur '$DEPLOY_USER'"
-echo "   2. Initialisez Vault : cd /opt/lexback && docker compose -f docker-compose.prod.yml up -d vault redis"
+echo "   2. Initialisez Vault : cd /opt/lexbenin/prod/lexback && docker compose -f docker-compose.prod.yml up -d vault redis"
 echo "   3. Lancez ./deploy/vault/scripts/vaultctl.sh init | unseal | bootstrap | put-secrets"
