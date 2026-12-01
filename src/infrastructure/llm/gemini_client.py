@@ -1,11 +1,14 @@
 import logging
 
-from google import genai
 from google.genai import types
 
 from src.core.config import get_settings
 from src.domain.schemas.rag import LegalResponseSchema
-from src.infrastructure.llm.retry import run_gemini_with_fallback, run_gemini_with_retry
+from src.infrastructure.llm.retry import (
+    build_genai_client,
+    run_gemini_with_fallback,
+    run_gemini_with_retry,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -18,11 +21,12 @@ class GeminiClient:
 
     def __init__(self, api_key: str | None = None):
         self.api_key = api_key or settings.GEMINI_API_KEY
-        self.client: genai.Client | None = None
         self.last_used_model = None
-        if self.api_key:
-            self.client = genai.Client(api_key=self.api_key)
-        else:
+        self.client = build_genai_client(
+            self.api_key,
+            timeout_ms=settings.GEMINI_TIMEOUT_MS,
+        )
+        if not self.client:
             logger.warning(
                 "GEMINI_API_KEY non configurée. Le client Gemini fonctionnera en mode simulation."
             )
