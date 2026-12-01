@@ -31,7 +31,7 @@ require_token() {
 
 write_to_approle_volume() {
   # $1 = nom de fichier, contenu sur stdin. uid/gid 100:1000 = utilisateur "vault" de l'image HashiCorp.
-  docker run --rm -i -v "${APPROLE_VOLUME}:/approle" alpine:3.20 sh -c \
+  docker run --rm -i -v "${APPROLE_VOLUME}:/approle" alpine:3.24 sh -c \
     "cat > /approle/$1 && chown 100:1000 /approle/$1 && chmod 400 /approle/$1"
 }
 

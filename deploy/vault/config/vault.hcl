@@ -1,7 +1,7 @@
 # Vault auto-hébergé (stockage Raft, un seul nœud). Écoute uniquement dans le réseau Docker :
 # l'hôte n'y accède que via 127.0.0.1:8200 (tunnel SSH pour l'UI). TLS non requis : trafic interne.
 ui            = true
-disable_mlock = false
+disable_mlock = true
 api_addr      = "http://vault:8200"
 cluster_addr  = "http://vault:8201"
 

@@ -1,8 +1,6 @@
-version: '3.8'
-
 services:
   postgres:
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:pg19
     container_name: lexbenin_postgres
     restart: always
     environment:
@@ -20,7 +18,7 @@ services:
       retries: 5
 
   redis:
-    image: redis:8.4-alpine
+    image: redis:8.12-alpine
     container_name: lexbenin_redis
     restart: always
     ports:

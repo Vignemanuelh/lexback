@@ -10,11 +10,9 @@ x-backend-env: &backend-env
 
 services:
   vault:
-    image: hashicorp/vault:1.18
+    image: hashicorp/vault:2.2
     restart: unless-stopped
     command: ["vault", "server", "-config=/vault/config/vault.hcl"]
-    cap_add:
-      - IPC_LOCK
     environment:
       VAULT_ADDR: http://127.0.0.1:8200
     ports:
@@ -32,7 +30,7 @@ services:
       - lexback_net
 
   vault-agent:
-    image: hashicorp/vault:1.18
+    image: hashicorp/vault:2.2
     restart: unless-stopped
     command: ["vault", "agent", "-config=/vault/agent/agent.hcl"]
     depends_on:
@@ -51,7 +49,7 @@ services:
       - lexback_net
 
   redis:
-    image: redis:8.4-alpine
+    image: redis:8.12-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
