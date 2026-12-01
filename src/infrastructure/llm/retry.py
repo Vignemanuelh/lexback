@@ -3,9 +3,20 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 
+from google import genai
+from google.genai import types
+
 logger = logging.getLogger(__name__)
 
-TRANSIENT_ERROR_MARKERS = ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded")
+TRANSIENT_ERROR_MARKERS = (
+    "503",
+    "504",
+    "429",
+    "UNAVAILABLE",
+    "DEADLINE_EXCEEDED",
+    "RESOURCE_EXHAUSTED",
+    "overloaded",
+)
 FALLBACK_ERROR_MARKERS = (
     *TRANSIENT_ERROR_MARKERS,
     "404",
@@ -17,6 +28,24 @@ FALLBACK_ERROR_MARKERS = (
 )
 
 _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def build_genai_client(
+    api_key: str | None,
+    *,
+    timeout_ms: int = 15000,
+) -> genai.Client | None:
+    """Construit un client Google GenAI avec timeout borné et bascule immédiate sans boucles SDK."""
+    if not api_key:
+        return None
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=timeout_ms,
+            # Laisse run_gemini_with_fallback basculer de modèle sans bloquer sur les retries SDK
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
 
 
 def clear_model_cooldowns() -> None:

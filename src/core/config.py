@@ -87,13 +87,15 @@ class Settings(BaseSettings):
 
     # Google Gemini (Free Tier Multi-Modèles)
     GEMINI_API_KEY: str = ""
-    GEMINI_TEXT_MODEL: str = "gemini-4-hydrogen"
+    GEMINI_TEXT_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_FALLBACK_MODELS: str = (
-        "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite,"
-        "gemini-3.6-flash,gemini-3-flash-preview,gemini-2.5-flash-lite"
+        "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash,"
+        "gemini-4-hydrogen,gemini-3.6-flash,gemini-3.5-flash,gemini-3.7-flash"
     )
     GEMINI_MODEL_COOLDOWN_SECONDS: int = 60
-    GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
+    GEMINI_TIMEOUT_MS: int = 15000
+    GEMINI_MULTIMODAL_TIMEOUT_MS: int = 30000
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_DIMENSION: int = 768
 
     # Langfuse Observabilité

@@ -5,11 +5,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from google import genai
 from google.genai import types
 
 from src.core.config import get_settings
-from src.infrastructure.llm.retry import run_gemini_with_fallback
+from src.infrastructure.llm.retry import build_genai_client, run_gemini_with_fallback
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -39,9 +38,10 @@ class VisionAnalyzer:
 
     def __init__(self, gemini_api_key: str | None = None):
         self.api_key = gemini_api_key or settings.GEMINI_API_KEY
-        self.client: genai.Client | None = None
-        if self.api_key:
-            self.client = genai.Client(api_key=self.api_key)
+        self.client = build_genai_client(
+            self.api_key,
+            timeout_ms=settings.GEMINI_MULTIMODAL_TIMEOUT_MS,
+        )
 
     async def analyze_image_file(self, image_path: str) -> dict[str, Any]:
         """Extrait le texte et analyse le contexte d'une capture d'écran via Gemini Vision."""

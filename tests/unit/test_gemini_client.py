@@ -86,7 +86,7 @@ async def test_gemini_client_fallback_on_429_and_cooldown(monkeypatch):
 
     def fake_generate(*, model: str, **_kwargs):
         called_models.append(model)
-        if model == "gemini-4-hydrogen":
+        if model == "gemini-3.5-flash-lite":
             raise RuntimeError("429 RESOURCE_EXHAUSTED: free tier limit reached")
         return ok_resp
 
@@ -95,14 +95,14 @@ async def test_gemini_client_fallback_on_429_and_cooldown(monkeypatch):
 
     res1 = await client.generate_legal_response("prompt", "sys")
     assert res1.statut_legal == LegalStatus.AUTORISE
-    assert client.last_used_model == "gemini-3.8-flash"
-    assert called_models == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert client.last_used_model == "gemini-3.1-flash-lite"
+    assert called_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
-    # Appel suivant pendant le cooldown : saute directement gemini-4-hydrogen
+    # Appel suivant pendant le cooldown : saute directement gemini-3.5-flash-lite
     called_models.clear()
     res2 = await client.generate_legal_response("prompt", "sys")
     assert res2.statut_legal == LegalStatus.AUTORISE
-    assert called_models == ["gemini-3.8-flash"]
+    assert called_models == ["gemini-3.1-flash-lite"]
     clear_model_cooldowns()
 
 
@@ -120,3 +120,27 @@ async def test_gemini_client_does_not_swallow_non_fallback_errors():
     with pytest.raises(ValueError, match="400 INVALID_ARGUMENT"):
         await client.generate_legal_response("prompt", "sys")
     assert mock_genai_client.models.generate_content.call_count == 1
+
+
+def test_build_genai_client_and_504_fallback(monkeypatch):
+    """Vérifie la configuration attempts=1/timeout sur le client GenAI et la bascule sur 504."""
+    from src.infrastructure.llm import retry as retry_module
+    from src.infrastructure.llm.retry import build_genai_client, is_fallback_eligible_error
+
+    assert build_genai_client(None) is None
+
+    captured: dict = {}
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options):
+            captured["api_key"] = api_key
+            captured["http_options"] = http_options
+
+    monkeypatch.setattr(retry_module.genai, "Client", FakeClient)
+    built = build_genai_client("test-key", timeout_ms=12345)
+    assert isinstance(built, FakeClient)
+    assert captured["api_key"] == "test-key"
+    assert captured["http_options"].timeout == 12345
+    assert captured["http_options"].retry_options.attempts == 1
+
+    assert is_fallback_eligible_error(RuntimeError("504 DEADLINE_EXCEEDED: timed out")) is True

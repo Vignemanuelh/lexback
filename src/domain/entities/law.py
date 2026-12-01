@@ -120,7 +120,7 @@ class ArticleEmbedding(Base):
         UUID(as_uuid=True), ForeignKey("legal_articles.id", ondelete="CASCADE"), nullable=False
     )
     model_name: Mapped[str] = mapped_column(
-        String(100), default="text-embedding-004", nullable=False
+        String(100), default="gemini-embedding-2", nullable=False
     )
     embedding = mapped_column(VECTOR(768), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
