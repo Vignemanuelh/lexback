@@ -50,22 +50,25 @@ def test_get_text_model_candidates_preserves_order_and_deduplicates():
 
     default_settings = Settings(_env_file=None)
     assert default_settings.get_text_model_candidates() == [
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
         "gemini-3.6-flash",
-        "gemini-3-flash-preview",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.7-flash",
     ]
-    assert default_settings.GEMINI_EMBEDDING_MODEL == "text-embedding-004"
+    assert default_settings.GEMINI_EMBEDDING_MODEL == "gemini-embedding-2"
+    assert default_settings.GEMINI_TIMEOUT_MS == 15000
+    assert default_settings.GEMINI_MULTIMODAL_TIMEOUT_MS == 30000
 
     custom_settings = Settings(
         _env_file=None,
         GEMINI_TEXT_MODEL="gemini-3.6-flash",
-        GEMINI_FALLBACK_MODELS="gemini-4-hydrogen, gemini-3.6-flash, gemini-2.5-flash-lite",
+        GEMINI_FALLBACK_MODELS="gemini-3.5-flash-lite, gemini-3.6-flash, gemini-3.1-flash-lite",
     )
     assert custom_settings.get_text_model_candidates() == [
         "gemini-3.6-flash",
-        "gemini-4-hydrogen",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
     ]
