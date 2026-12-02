@@ -1,9 +1,20 @@
+import asyncio
 import logging
+from typing import Any
 
 from google.genai import types
 
 from src.core.config import get_settings
-from src.domain.schemas.rag import LegalResponseSchema
+from src.domain.schemas.intent import (
+    DECISION_QUESTIONS,
+    IntentDecision,
+    strip_leading_politeness,
+)
+from src.domain.schemas.rag import (
+    ConversationSubtype,
+    InteractionKind,
+    LegalResponseSchema,
+)
 from src.infrastructure.llm.retry import (
     build_genai_client,
     run_gemini_with_fallback,
@@ -15,7 +26,7 @@ settings = get_settings()
 
 
 class GeminiClient:
-    """Client d'intégration officiel Google GenAI pour Gemini et embeddings."""
+    """Client d'intégration officiel Google GenAI pour Gemini, décisions et embeddings."""
 
     last_used_model: str | None = None
 
@@ -26,9 +37,89 @@ class GeminiClient:
             self.api_key,
             timeout_ms=settings.GEMINI_TIMEOUT_MS,
         )
+        # L'API Decisions (gemini-decision-1) est exposée sur v1beta
+        self.decision_client = build_genai_client(
+            self.api_key,
+            timeout_ms=settings.GEMINI_DECISION_TIMEOUT_MS,
+            api_version="v1beta",
+        )
         if not self.client:
             logger.warning(
                 "GEMINI_API_KEY non configurée. Le client Gemini fonctionnera en mode simulation."
+            )
+
+    async def classify_intent(self, text: str) -> IntentDecision:
+        """Qualifie l'intention citoyenne via gemini-decision-1 (sans génération de texte)."""
+        cleaned = strip_leading_politeness(text)
+        decision_client = self.decision_client
+        if not decision_client:
+            return IntentDecision(
+                kind=InteractionKind.LEGAL_ANALYSIS,
+                confidence=1.0,
+                cleaned_query=cleaned,
+                source="simulation",
+            )
+
+        try:
+            decisions_api: Any = getattr(decision_client, "decisions", None)
+            if not decisions_api:
+                return IntentDecision(
+                    kind=InteractionKind.LEGAL_ANALYSIS,
+                    confidence=1.0,
+                    cleaned_query=cleaned,
+                    source="fallback",
+                )
+            result = await asyncio.to_thread(
+                lambda: decisions_api.create(
+                    model=settings.GEMINI_DECISION_MODEL,
+                    input=text,
+                    questions=DECISION_QUESTIONS,
+                )
+            )
+            answers = getattr(result, "answers", None) or {}
+            intent_ans = answers.get("intent")
+            conv_ans = answers.get("conversation_type")
+
+            raw_kind = str(getattr(intent_ans, "choice", ""))
+            confidence = float(getattr(intent_ans, "confidence", 0.0))
+
+            try:
+                resolved_kind = InteractionKind(raw_kind)
+            except ValueError:
+                resolved_kind = InteractionKind.LEGAL_ANALYSIS
+
+            # Fail-safe : en cas de doute du modèle décisionnel, laisser passer vers le RAG juridique
+            if (
+                resolved_kind != InteractionKind.LEGAL_ANALYSIS
+                and confidence < settings.GEMINI_DECISION_MIN_CONFIDENCE
+            ):
+                return IntentDecision(
+                    kind=InteractionKind.LEGAL_ANALYSIS,
+                    confidence=confidence,
+                    cleaned_query=cleaned,
+                    source=f"{settings.GEMINI_DECISION_MODEL}-low-conf",
+                )
+
+            raw_subtype = str(getattr(conv_ans, "choice", ConversationSubtype.GREETING.value))
+            try:
+                resolved_subtype = ConversationSubtype(raw_subtype)
+            except ValueError:
+                resolved_subtype = ConversationSubtype.GREETING
+
+            return IntentDecision(
+                kind=resolved_kind,
+                confidence=confidence,
+                subtype=resolved_subtype,
+                cleaned_query=cleaned if resolved_kind == InteractionKind.LEGAL_ANALYSIS else text.strip(),
+                source=settings.GEMINI_DECISION_MODEL,
+            )
+        except Exception as exc:
+            logger.warning("Repli après indisponibilité du modèle décisionnel: %s", exc)
+            return IntentDecision(
+                kind=InteractionKind.LEGAL_ANALYSIS,
+                confidence=1.0,
+                cleaned_query=cleaned,
+                source="fallback",
             )
 
     async def get_embedding(self, text: str) -> list[float]:

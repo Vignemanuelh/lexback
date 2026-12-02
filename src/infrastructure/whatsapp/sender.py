@@ -41,8 +41,23 @@ class WhatsAppMessageSender:
     def messages_endpoint(self) -> str:
         return f"{self.base_url}/{self.api_version}/{self.phone_number_id}/messages"
 
+    def format_conversational_message(self, response: LegalQuestionResponse) -> str:
+        """Formate un message d'accueil ou de clarification WhatsApp sans verdict juridique."""
+        parts = [
+            "🏛️ *LEXBENIN — Assistant Numérique Citoyen*\n",
+            response.explication_vulgarisee,
+        ]
+        if response.suggestions:
+            parts.append("\n💡 *Exemples de questions :*")
+            for idx, suggestion in enumerate(response.suggestions[:3], start=1):
+                parts.append(f"{idx}. _{suggestion}_")
+        return "\n".join(parts)
+
     def format_legal_message(self, response: LegalQuestionResponse) -> str:
         """Formate la réponse juridique sous forme de message WhatsApp pédagogique et structuré."""
+        if response.statut_legal is None:
+            return self.format_conversational_message(response)
+
         status_label = STATUS_EMOJIS.get(response.statut_legal, response.statut_legal.value.upper())
         articles_str = (
             ", ".join(response.articles_cites) if response.articles_cites else "Aucun article direct"
@@ -62,7 +77,8 @@ class WhatsAppMessageSender:
                 "Nous vous recommandons de demander l'avis d'un juriste spécialisé.\n"
             )
 
-        message_parts.append(f"ℹ️ _{response.avertissement_legal}_")
+        if response.avertissement_legal:
+            message_parts.append(f"ℹ️ _{response.avertissement_legal}_")
         return "\n".join(message_parts)
 
     async def send_text_message(self, recipient_phone: str, text: str) -> dict[str, Any]:

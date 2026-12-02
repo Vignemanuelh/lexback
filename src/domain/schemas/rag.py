@@ -1,6 +1,6 @@
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LegalStatus(StrEnum):
@@ -10,6 +10,25 @@ class LegalStatus(StrEnum):
     INTERDIT = "interdit"
     A_RISQUE = "à risque"
     ZONE_GRISE = "zone grise"
+
+
+class InteractionKind(StrEnum):
+    """Catégorie d'intention détectée pour adapter le routage et l'affichage."""
+
+    LEGAL_ANALYSIS = "legal_analysis"
+    CONVERSATIONAL = "conversational"
+    CLARIFICATION_NEEDED = "clarification_needed"
+    OUT_OF_SCOPE = "out_of_scope"
+
+
+class ConversationSubtype(StrEnum):
+    """Sous-catégorie des échanges purement conversationnels."""
+
+    GREETING = "greeting"
+    THANKS = "thanks"
+    GOODBYE = "goodbye"
+    ASSISTANT_INFO = "assistant_info"
+    ACKNOWLEDGEMENT = "acknowledgement"
 
 
 class LegalResponseSchema(BaseModel):
@@ -50,10 +69,19 @@ class LegalQuestionRequest(BaseModel):
     """Requête utilisateur envoyée à l'API."""
 
     question: str = Field(
-        ..., min_length=3, max_length=2000, description="Question en langage naturel de l'usager."
+        ..., min_length=1, max_length=2000, description="Question en langage naturel de l'usager."
     )
     user_id: str | None = Field(None, description="Identifiant usager (anonymisé ou session web).")
     channel: str = Field("WEB", description="Canal d'origine: WEB ou WHATSAPP.")
+
+    @field_validator("question")
+    @classmethod
+    def _strip_and_require_non_empty(cls, value: str) -> str:
+        """Supprime les espaces superflus et rejette les messages purement vides."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Le message ne peut pas être vide.")
+        return cleaned
 
 
 class LegalArticleCitation(BaseModel):
@@ -70,14 +98,25 @@ class LegalQuestionResponse(BaseModel):
 
     interaction_id: str
     interaction_token: str | None = None
-    statut_legal: LegalStatus
-    articles_cites: list[str]
+    response_kind: InteractionKind = InteractionKind.LEGAL_ANALYSIS
+    statut_legal: LegalStatus | None = None
+    articles_cites: list[str] = Field(default_factory=list)
     explication_vulgarisee: str
-    conseil_pratique: str
-    avertissement_legal: str
-    necessite_escalade: bool
+    conseil_pratique: str = ""
+    avertissement_legal: str = ""
+    necessite_escalade: bool = False
     sources: list[LegalArticleCitation] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
     confidence_score: float = 1.0
+
+    @model_validator(mode="after")
+    def _enforce_legal_status_for_legal_analysis(self) -> "LegalQuestionResponse":
+        """RG-JUR4 : Exige une qualification légale dès qu'une analyse juridique est rendue."""
+        if self.response_kind == InteractionKind.LEGAL_ANALYSIS and self.statut_legal is None:
+            raise ValueError(
+                "statut_legal est obligatoire lorsque response_kind='legal_analysis'."
+            )
+        return self
 
 
 class CitizenFeedbackRequest(BaseModel):

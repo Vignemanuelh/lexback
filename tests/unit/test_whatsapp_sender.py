@@ -138,3 +138,21 @@ async def test_send_audio_message():
         assert "messages" in res_real
         mock_post.assert_called_once()
 
+
+def test_format_conversational_message_and_none_status():
+    from src.domain.schemas.rag import InteractionKind
+
+    sender = WhatsAppMessageSender()
+    conv = LegalQuestionResponse(
+        interaction_id="uuid-conv",
+        response_kind=InteractionKind.CONVERSATIONAL,
+        statut_legal=None,
+        explication_vulgarisee="Bonjour ! Je suis LexBénin.",
+        suggestions=["Puis-je publier une photo ?"],
+    )
+    msg = sender.format_legal_message(conv)
+    assert "LEXBENIN" in msg
+    assert "Bonjour ! Je suis LexBénin." in msg
+    assert "Puis-je publier une photo ?" in msg
+    assert "ZONE GRISE" not in msg
+
