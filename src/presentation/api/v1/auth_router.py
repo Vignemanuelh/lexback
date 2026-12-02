@@ -2,6 +2,7 @@
 
 import uuid
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +36,7 @@ from src.presentation.security import (
 )
 
 router = APIRouter(prefix="/auth", tags=["Authentification & Sessions"])
+logger = structlog.get_logger(__name__)
 
 
 def _client_meta(request: Request) -> tuple[str | None, str | None]:
@@ -276,6 +278,7 @@ async def request_password_reset(
     request: Request,
     db: AsyncSession = Depends(get_db_session),
 ):
+    """Vérifie le compte en base et envoie le lien de réinitialisation sans masquer les erreurs."""
     ip_addr, user_agent = _client_meta(request)
     service = AuthService()
     try:
@@ -285,11 +288,18 @@ async def request_password_reset(
             ip_address=ip_addr,
             user_agent=user_agent,
         )
-    except Exception:
-        dev_url = None
+    except AuthServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except Exception as exc:
+        logger.error("erreur_inattendue_password_reset", error=str(exc), exc_info=True)
+        raise HTTPException(
+            status_code=503,
+            detail="Impossible de traiter la demande de réinitialisation pour le moment.",
+        ) from exc
+
     resp: dict[str, str | None] = {
         "status": "ok",
-        "message": "Si un compte vérifié correspond à cet e-mail, un lien de réinitialisation a été envoyé.",
+        "message": "Un lien de réinitialisation vient d'être envoyé à votre adresse e-mail.",
     }
     if dev_url:
         resp["dev_reset_url"] = dev_url
