@@ -64,6 +64,31 @@ def _check_memory_limit(key: str, limit: int, window_seconds: int) -> bool:
     return True
 
 
+async def _enforce_rate_limit(
+    request: Request,
+    *,
+    scope: str,
+    limit: int,
+    window_seconds: int,
+    detail: str = "Trop de tentatives. Veuillez patienter avant de réessayer.",
+) -> None:
+    """Applique la vérification Redis/mémoire par IP et lève HTTP 429 si dépassée."""
+    safe_limit = max(1, int(limit))
+    ip = extract_client_ip(request)
+    bucket_key = f"lexbenin:rl:{scope}:{ip}"
+
+    allowed = await _check_redis_limit(bucket_key, limit=safe_limit, window_seconds=window_seconds)
+    if allowed is None:
+        allowed = _check_memory_limit(bucket_key, limit=safe_limit, window_seconds=window_seconds)
+
+    if not allowed:
+        logger.warning("rate_limit_depasse", scope=scope, ip=ip, limit=safe_limit)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=detail,
+        )
+
+
 def rate_limit(
     scope: str,
     limit_selector: Callable[[SecuritySettings], int],
@@ -76,19 +101,31 @@ def rate_limit(
         db: AsyncSession = Depends(get_db_session),
     ) -> None:
         sec = await get_security_settings(db)
-        limit = max(1, int(limit_selector(sec)))
-        ip = extract_client_ip(request)
-        bucket_key = f"lexbenin:rl:{scope}:{ip}"
+        await _enforce_rate_limit(
+            request,
+            scope=scope,
+            limit=limit_selector(sec),
+            window_seconds=window_seconds,
+        )
 
-        allowed = await _check_redis_limit(bucket_key, limit=limit, window_seconds=window_seconds)
-        if allowed is None:
-            allowed = _check_memory_limit(bucket_key, limit=limit, window_seconds=window_seconds)
+    return _dependency
 
-        if not allowed:
-            logger.warning("rate_limit_depasse", scope=scope, ip=ip, limit=limit)
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Trop de tentatives. Veuillez patienter avant de réessayer.",
-            )
+
+def rate_limit_static(
+    scope: str,
+    limit_getter: Callable[[], int],
+    window_seconds: int = 60,
+    detail: str = "Trop de requêtes. Veuillez patienter avant de réessayer.",
+):
+    """Fabrique de dépendance rate-limit par IP sans requête DB (adaptée aux endpoints publics)."""
+
+    async def _dependency(request: Request) -> None:
+        await _enforce_rate_limit(
+            request,
+            scope=scope,
+            limit=limit_getter(),
+            window_seconds=window_seconds,
+            detail=detail,
+        )
 
     return _dependency
