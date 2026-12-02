@@ -144,3 +144,55 @@ def test_build_genai_client_and_504_fallback(monkeypatch):
     assert captured["http_options"].retry_options.attempts == 1
 
     assert is_fallback_eligible_error(RuntimeError("504 DEADLINE_EXCEEDED: timed out")) is True
+
+
+@pytest.mark.asyncio
+async def test_gemini_client_classify_intent_decision_model(monkeypatch):
+    """Vérifie le routage via gemini-decision-1, le seuil de confiance et le repli fail-safe."""
+    from types import SimpleNamespace
+
+    from src.core.config import Settings
+    from src.domain.schemas.rag import ConversationSubtype, InteractionKind
+    from src.infrastructure.llm import gemini_client as gc_module
+
+    monkeypatch.setattr(gc_module, "settings", Settings(_env_file=None))
+
+    # 1. Mode simulation (sans clé API) -> laisse passer vers legal_analysis
+    sim_client = GeminiClient(api_key=None)
+    sim_client.decision_client = None
+    sim_dec = await sim_client.classify_intent("Quelle est la recette du riz ?")
+    assert sim_dec.kind == InteractionKind.LEGAL_ANALYSIS
+    assert sim_dec.source == "simulation"
+
+    # 2. Réponse conversationnelle haute confiance
+    client = GeminiClient(api_key="fake-key")
+    mock_decision_client = MagicMock()
+    mock_decision_client.decisions.create.return_value = SimpleNamespace(
+        answers={
+            "intent": SimpleNamespace(choice="conversational", confidence=0.99),
+            "conversation_type": SimpleNamespace(choice="greeting", confidence=0.98),
+        }
+    )
+    client.decision_client = mock_decision_client
+    dec = await client.classify_intent("Bonjour monsieur comment allez-vous aujourd'hui ?")
+    assert dec.kind == InteractionKind.CONVERSATIONAL
+    assert dec.subtype == ConversationSubtype.GREETING
+    assert dec.confidence == 0.99
+    assert dec.source == "gemini-decision-1"
+
+    # 3. Confiance sous le seuil minimal (0.40 < 0.65) -> repli prudent sur legal_analysis
+    mock_decision_client.decisions.create.return_value = SimpleNamespace(
+        answers={
+            "intent": SimpleNamespace(choice="out_of_scope", confidence=0.40),
+            "conversation_type": SimpleNamespace(choice="greeting", confidence=0.50),
+        }
+    )
+    low_dec = await client.classify_intent("Drone connecté")
+    assert low_dec.kind == InteractionKind.LEGAL_ANALYSIS
+    assert low_dec.source.endswith("-low-conf")
+
+    # 4. Erreur réseau/API Decisions -> repli sans exception vers legal_analysis
+    mock_decision_client.decisions.create.side_effect = RuntimeError("503 UNAVAILABLE")
+    err_dec = await client.classify_intent("Bonjour monsieur ?")
+    assert err_dec.kind == InteractionKind.LEGAL_ANALYSIS
+    assert err_dec.source == "fallback"

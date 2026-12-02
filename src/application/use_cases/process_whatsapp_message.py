@@ -10,7 +10,7 @@ from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
 from src.core.config import get_settings
 from src.core.security import pseudonymize_identifier
 from src.domain.entities.interaction import CitizenInteraction, LegalEscalation
-from src.domain.schemas.rag import LegalQuestionRequest
+from src.domain.schemas.rag import InteractionKind, LegalQuestionRequest
 from src.infrastructure.audio.synthesizer import SpeechSynthesizer
 from src.infrastructure.audio.transcriber import AudioTranscriber
 from src.infrastructure.vision.analyzer import VisionAnalyzer
@@ -192,7 +192,7 @@ class ProcessWhatsAppMessageUseCase:
             )
             return {"status": "empty_input"}
 
-        # 2. Interrogation du moteur RAG juridique
+        # 2. Interrogation du routeur d'intention et du moteur RAG juridique
         legal_request = LegalQuestionRequest(
             question=question_text,
             user_id=user_hash,
@@ -204,7 +204,24 @@ class ProcessWhatsAppMessageUseCase:
             prehashed_user_hash=user_hash,
         )
 
-        # 3. Envoi de la réponse structurée à l'usager (texte enrichi avec boutons)
+        # 2.bis Échange conversationnel, demande de précision ou hors-champ (sans carte juridique)
+        if legal_response.response_kind != InteractionKind.LEGAL_ANALYSIS:
+            conversational_text = self.whatsapp_sender.format_conversational_message(
+                legal_response
+            )
+            await self.whatsapp_sender.send_text_message(
+                recipient_phone=sender_phone,
+                text=conversational_text,
+            )
+            return {
+                "status": "processed",
+                "interaction_id": legal_response.interaction_id,
+                "response_kind": legal_response.response_kind.value,
+                "statut_legal": None,
+                "user_hash": user_hash,
+            }
+
+        # 3. Envoi de la réponse juridique structurée à l'usager (texte enrichi avec boutons)
         await self.whatsapp_sender.send_legal_response(
             recipient_phone=sender_phone,
             response=legal_response,
@@ -232,6 +249,7 @@ class ProcessWhatsAppMessageUseCase:
         return {
             "status": "processed",
             "interaction_id": legal_response.interaction_id,
-            "statut_legal": legal_response.statut_legal.value,
+            "response_kind": legal_response.response_kind.value,
+            "statut_legal": legal_response.statut_legal.value if legal_response.statut_legal else None,
             "user_hash": user_hash,
         }

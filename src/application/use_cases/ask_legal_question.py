@@ -1,3 +1,4 @@
+import inspect
 import logging
 import uuid
 
@@ -5,10 +6,16 @@ from langfuse import observe
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.application.guardrails.citation_guardrail import CitationGuardrail
+from src.application.guardrails.intent_classifier import (
+    build_non_legal_reply,
+    precheck_obvious_intent,
+)
 from src.core.config import get_settings
 from src.core.security import pseudonymize_identifier, sign_interaction_token
 from src.domain.entities.interaction import CitizenInteraction
+from src.domain.schemas.intent import IntentDecision, strip_leading_politeness
 from src.domain.schemas.rag import (
+    InteractionKind,
     LegalArticleCitation,
     LegalQuestionRequest,
     LegalQuestionResponse,
@@ -37,7 +44,7 @@ RÈGLES D'OR DE COMPORTEMENT :
 
 
 class AskLegalQuestionUseCase:
-    """Cas d'usage principal orchestrant la recherche hybride, Gemini, les garde-fous et Langfuse."""
+    """Cas d'usage principal orchestrant routage d'intention, recherche hybride, Gemini, garde-fous et Langfuse."""
 
     def __init__(
         self,
@@ -54,6 +61,81 @@ class AskLegalQuestionUseCase:
     def _hash_user_id(self, user_id: str | None) -> str:
         return pseudonymize_identifier(user_id)
 
+    async def _resolve_intent(self, question: str) -> IntentDecision:
+        """Détermine l'intention via pré-filtre rapide puis modèle gemini-decision-1."""
+        obvious = precheck_obvious_intent(question)
+        if obvious is not None:
+            return obvious
+
+        decision_span = self.tracer.start_span(
+            trace_id="",
+            name="intent_decision",
+            span_type="guardrail",
+            inputs={"query": question},
+            metadata={"model": settings.GEMINI_DECISION_MODEL},
+        )
+        classify_fn = getattr(self.gemini_client, "classify_intent", None)
+        if callable(classify_fn):
+            maybe_decision = classify_fn(question)
+            if inspect.isawaitable(maybe_decision):
+                awaited = await maybe_decision
+                if isinstance(awaited, IntentDecision):
+                    self.tracer.end_span(
+                        decision_span,
+                        outputs={
+                            "kind": awaited.kind.value,
+                            "confidence": awaited.confidence,
+                            "source": awaited.source,
+                        },
+                    )
+                    return awaited
+
+        fallback = IntentDecision(
+            kind=InteractionKind.LEGAL_ANALYSIS,
+            confidence=1.0,
+            cleaned_query=strip_leading_politeness(question),
+            source="default",
+        )
+        self.tracer.end_span(
+            decision_span,
+            outputs={"kind": fallback.kind.value, "source": fallback.source},
+        )
+        return fallback
+
+    async def _persist_interaction(
+        self,
+        *,
+        session: AsyncSession,
+        request: LegalQuestionRequest,
+        user_hash: str,
+        normalized_query: str,
+        legal_status_value: str,
+        response_text: str,
+        cited_articles: list[str],
+        confidence_score: float,
+        is_escalated: bool,
+    ) -> tuple[str, str]:
+        """Enregistre l'échange en base PostgreSQL et signe le jeton HMAC associé."""
+        interaction_uuid = uuid.uuid4()
+        interaction = CitizenInteraction(
+            id=interaction_uuid,
+            channel=request.channel,
+            user_hash=user_hash,
+            raw_input=request.question,
+            input_type="TEXT",
+            normalized_query=normalized_query,
+            legal_status=legal_status_value,
+            response_text=response_text,
+            cited_articles=cited_articles,
+            confidence_score=confidence_score,
+            is_escalated=is_escalated,
+        )
+        session.add(interaction)
+        await session.commit()
+        await session.refresh(interaction)
+        resolved_id = str(interaction.id or interaction_uuid)
+        return resolved_id, sign_interaction_token(resolved_id, user_hash)
+
     @observe(name="ask_legal_question")
     async def execute(
         self,
@@ -62,17 +144,50 @@ class AskLegalQuestionUseCase:
         prehashed_user_hash: str | None = None,
     ) -> LegalQuestionResponse:
         """Exécute l'orchestration de bout en bout."""
+        resolved_user_hash = prehashed_user_hash or self._hash_user_id(request.user_id)
+
+        # 0. Routage d'intention (pré-filtre < 1 ms + gemini-decision-1)
+        decision = await self._resolve_intent(request.question)
+        if decision.kind != InteractionKind.LEGAL_ANALYSIS:
+            reply_text, suggestions = build_non_legal_reply(decision)
+            resolved_id, token = await self._persist_interaction(
+                session=session,
+                request=request,
+                user_hash=resolved_user_hash,
+                normalized_query=request.question.strip(),
+                legal_status_value=decision.kind.value,
+                response_text=reply_text,
+                cited_articles=[],
+                confidence_score=decision.confidence,
+                is_escalated=False,
+            )
+            return LegalQuestionResponse(
+                interaction_id=resolved_id,
+                interaction_token=token,
+                response_kind=decision.kind,
+                statut_legal=None,
+                articles_cites=[],
+                explication_vulgarisee=reply_text,
+                conseil_pratique="",
+                avertissement_legal="",
+                necessite_escalade=False,
+                sources=[],
+                suggestions=suggestions,
+                confidence_score=decision.confidence,
+            )
+
+        effective_query = decision.cleaned_query or strip_leading_politeness(request.question)
 
         # 1. Recherche documentaire hybride
         search_span = self.tracer.start_span(
             trace_id="",
             name="hybrid_search",
             span_type="retriever",
-            inputs={"query": request.question, "top_k": 4},
+            inputs={"query": effective_query, "top_k": 4},
         )
         search_results = await self.search_engine.search(
             session=session,
-            query=request.question,
+            query=effective_query,
             top_k=4,
         )
         self.tracer.end_span(
@@ -172,29 +287,23 @@ Rédige ta réponse structurée en respectant scrupuleusement les règles et le 
             is_valid = guard_check.is_valid
 
         # 5. Enregistrement de l'interaction en base PostgreSQL
-        resolved_user_hash = prehashed_user_hash or self._hash_user_id(request.user_id)
-        interaction_uuid = uuid.uuid4()
-        interaction = CitizenInteraction(
-            id=interaction_uuid,
-            channel=request.channel,
+        confidence = 1.0 if is_valid else 0.5
+        resolved_id, token = await self._persist_interaction(
+            session=session,
+            request=request,
             user_hash=resolved_user_hash,
-            raw_input=request.question,
-            input_type="TEXT",
-            normalized_query=request.question,
-            legal_status=schema_resp.statut_legal.value,
+            normalized_query=effective_query,
+            legal_status_value=schema_resp.statut_legal.value,
             response_text=schema_resp.explication_vulgarisee,
             cited_articles=schema_resp.articles_cites,
-            confidence_score=1.0 if is_valid else 0.5,
+            confidence_score=confidence,
             is_escalated=schema_resp.necessite_escalade,
         )
-        session.add(interaction)
-        await session.commit()
-        await session.refresh(interaction)
 
-        resolved_id = str(interaction.id or interaction_uuid)
         return LegalQuestionResponse(
             interaction_id=resolved_id,
-            interaction_token=sign_interaction_token(resolved_id, resolved_user_hash),
+            interaction_token=token,
+            response_kind=InteractionKind.LEGAL_ANALYSIS,
             statut_legal=schema_resp.statut_legal,
             articles_cites=schema_resp.articles_cites,
             explication_vulgarisee=schema_resp.explication_vulgarisee,
@@ -202,5 +311,6 @@ Rédige ta réponse structurée en respectant scrupuleusement les règles et le 
             avertissement_legal=schema_resp.avertissement_legal,
             necessite_escalade=schema_resp.necessite_escalade,
             sources=sources,
-            confidence_score=interaction.confidence_score,
+            suggestions=[],
+            confidence_score=confidence,
         )

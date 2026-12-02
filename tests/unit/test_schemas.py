@@ -2,7 +2,9 @@ import pytest
 from pydantic import ValidationError
 
 from src.domain.schemas.rag import (
+    InteractionKind,
     LegalQuestionRequest,
+    LegalQuestionResponse,
     LegalResponseSchema,
     LegalStatus,
 )
@@ -30,6 +32,28 @@ def test_legal_response_schema_validation():
 
 
 def test_question_request_length_validation():
-    """Vérifie le rejet des questions trop courtes (< 3 caractères)."""
+    """Vérifie l'acceptation des messages courts non vides ('ok') et le rejet des chaînes blanches."""
+    req = LegalQuestionRequest(question="  ok  ")
+    assert req.question == "ok"
+
     with pytest.raises(ValidationError):
-        LegalQuestionRequest(question="ab")
+        LegalQuestionRequest(question="   ")
+
+
+def test_legal_question_response_requires_status_only_for_legal_analysis():
+    """RG-JUR4 : Exige statut_legal pour une analyse juridique, mais autorise None en conversation."""
+    conv = LegalQuestionResponse(
+        interaction_id="conv-1",
+        response_kind=InteractionKind.CONVERSATIONAL,
+        statut_legal=None,
+        explication_vulgarisee="Bonjour ! Comment puis-je vous aider ?",
+    )
+    assert conv.statut_legal is None
+
+    with pytest.raises(ValidationError, match="statut_legal est obligatoire"):
+        LegalQuestionResponse(
+            interaction_id="legal-1",
+            response_kind=InteractionKind.LEGAL_ANALYSIS,
+            statut_legal=None,
+            explication_vulgarisee="Réponse juridique sans statut.",
+        )

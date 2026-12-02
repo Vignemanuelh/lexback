@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.application.guardrails.citation_guardrail import CitationGuardrail
+from src.application.guardrails.intent_classifier import precheck_obvious_intent
 from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
 from src.application.use_cases.ingest_law import IngestLawUseCase
 from src.core.database import get_db_session
@@ -28,8 +29,10 @@ from src.domain.schemas.rag import (
     EscalationItemResponse,
     EscalationRequest,
     EscalationUpdateRequest,
+    InteractionKind,
     LegalQuestionRequest,
     LegalQuestionResponse,
+    LegalStatus,
     MultimodalQuestionResponse,
     PartnerMetricsResponse,
 )
@@ -89,29 +92,38 @@ async def ask_legal_question_stream(
 
     async def event_generator():
         try:
-            # Étape 1 : Recherche
+            # Étape 1 : Statut initial adapté selon pré-filtre rapide
+            obvious = precheck_obvious_intent(request.question)
+            is_obvious_non_legal = (
+                obvious is not None and obvious.kind != InteractionKind.LEGAL_ANALYSIS
+            )
             yield (
                 "data: "
                 + json.dumps({
                     "type": "status",
-                    "stage": "searching",
-                    "message": "Recherche dans les 646 articles du Code du numérique...",
+                    "stage": "conversing" if is_obvious_non_legal else "searching",
+                    "message": (
+                        "Rédaction de la réponse..."
+                        if is_obvious_non_legal
+                        else "Analyse de votre message et recherche dans le Code du numérique..."
+                    ),
                 })
                 + "\n\n"
             )
 
             response = await use_case.execute(session=session, request=request)
 
-            # Étape 2 : Sources identifiées
-            yield (
-                "data: "
-                + json.dumps({
-                    "type": "sources",
-                    "articles": response.articles_cites,
-                    "sources": [s.model_dump() for s in response.sources],
-                })
-                + "\n\n"
-            )
+            # Étape 2 : Sources identifiées (uniquement pour une analyse juridique)
+            if response.response_kind == InteractionKind.LEGAL_ANALYSIS and response.sources:
+                yield (
+                    "data: "
+                    + json.dumps({
+                        "type": "sources",
+                        "articles": response.articles_cites,
+                        "sources": [s.model_dump() for s in response.sources],
+                    })
+                    + "\n\n"
+                )
 
             # Étape 3 : Émission progressive du texte
             words = response.explication_vulgarisee.split(" ")
@@ -601,24 +613,34 @@ async def get_partner_metrics(
         ]
         avg_sla = round(sum(durations_hours) / len(durations_hours), 2) if durations_hours else 0.0
 
+        legal_statuses = [s.value for s in LegalStatus]
         monthly_req = int(
             (
                 await session.execute(
                     select(func.count(CitizenInteraction.id)).where(
-                        CitizenInteraction.created_at >= thirty_days_ago
+                        CitizenInteraction.created_at >= thirty_days_ago,
+                        CitizenInteraction.legal_status.in_(legal_statuses),
                     )
                 )
             ).scalar()
             or 0
         )
         total_interactions = int(
-            (await session.execute(select(func.count(CitizenInteraction.id)))).scalar() or 0
+            (
+                await session.execute(
+                    select(func.count(CitizenInteraction.id)).where(
+                        CitizenInteraction.legal_status.in_(legal_statuses)
+                    )
+                )
+            ).scalar()
+            or 0
         )
         escalated_interactions = int(
             (
                 await session.execute(
                     select(func.count(CitizenInteraction.id)).where(
-                        CitizenInteraction.is_escalated.is_(True)
+                        CitizenInteraction.legal_status.in_(legal_statuses),
+                        CitizenInteraction.is_escalated.is_(True),
                     )
                 )
             ).scalar()
@@ -628,7 +650,8 @@ async def get_partner_metrics(
             (
                 await session.execute(
                     select(func.count(CitizenInteraction.id)).where(
-                        CitizenInteraction.confidence_score >= 0.9
+                        CitizenInteraction.legal_status.in_(legal_statuses),
+                        CitizenInteraction.confidence_score >= 0.9,
                     )
                 )
             ).scalar()

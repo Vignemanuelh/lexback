@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     GEMINI_MODEL_COOLDOWN_SECONDS: int = 60
     GEMINI_TIMEOUT_MS: int = 15000
     GEMINI_MULTIMODAL_TIMEOUT_MS: int = 30000
+    GEMINI_DECISION_MODEL: str = "gemini-decision-1"
+    GEMINI_DECISION_TIMEOUT_MS: int = 5000
+    GEMINI_DECISION_MIN_CONFIDENCE: float = 0.65
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_DIMENSION: int = 768
 

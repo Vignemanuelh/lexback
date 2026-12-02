@@ -61,6 +61,9 @@ def test_get_text_model_candidates_preserves_order_and_deduplicates():
     assert default_settings.GEMINI_EMBEDDING_MODEL == "gemini-embedding-2"
     assert default_settings.GEMINI_TIMEOUT_MS == 15000
     assert default_settings.GEMINI_MULTIMODAL_TIMEOUT_MS == 30000
+    assert default_settings.GEMINI_DECISION_MODEL == "gemini-decision-1"
+    assert default_settings.GEMINI_DECISION_TIMEOUT_MS == 5000
+    assert default_settings.GEMINI_DECISION_MIN_CONFIDENCE == 0.65
 
     custom_settings = Settings(
         _env_file=None,
