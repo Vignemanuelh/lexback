@@ -34,6 +34,7 @@ def build_genai_client(
     api_key: str | None,
     *,
     timeout_ms: int = 15000,
+    api_version: str | None = None,
 ) -> genai.Client | None:
     """Construit un client Google GenAI avec timeout borné et bascule immédiate sans boucles SDK."""
     if not api_key:
@@ -44,6 +45,7 @@ def build_genai_client(
             timeout=timeout_ms,
             # Laisse run_gemini_with_fallback basculer de modèle sans bloquer sur les retries SDK
             retry_options=types.HttpRetryOptions(attempts=1),
+            api_version=api_version,
         ),
     )
 

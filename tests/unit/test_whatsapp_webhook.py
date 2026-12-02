@@ -345,3 +345,57 @@ async def test_whatsapp_no_double_hash_consistency():
     assert len(added_entities) == 1
     assert added_entities[0].user_hash == expected_hash
 
+
+@pytest.mark.asyncio
+async def test_process_whatsapp_greeting_sends_simple_text_without_verdict():
+    from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
+    from src.domain.schemas.rag import InteractionKind
+
+    mock_gemini = MagicMock()
+    mock_search = MagicMock()
+    mock_search.search = AsyncMock()
+    real_ask = AskLegalQuestionUseCase(
+        gemini_client=mock_gemini,
+        search_engine=mock_search,
+        guardrail=MagicMock(),
+    )
+    mock_sender = MagicMock()
+    mock_sender.format_conversational_message.side_effect = (
+        lambda r: f"Accueil: {r.explication_vulgarisee}"
+    )
+    mock_sender.send_text_message = AsyncMock(return_value={"status": "sent"})
+    mock_sender.send_legal_response = AsyncMock()
+    use_case = ProcessWhatsAppMessageUseCase(
+        ask_use_case=real_ask,
+        whatsapp_sender=mock_sender,
+        transcriber=MagicMock(),
+        vision_analyzer=MagicMock(),
+    )
+
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock()
+    mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
+
+    payload = {
+        "entry": [{
+            "changes": [{
+                "value": {
+                    "messages": [{
+                        "from": "22997112233",
+                        "type": "text",
+                        "text": {"body": "Bonjour"},
+                    }]
+                }
+            }]
+        }]
+    }
+
+    res = await use_case.execute(session=mock_session, payload=payload)
+    assert res["status"] == "processed"
+    assert res["response_kind"] == InteractionKind.CONVERSATIONAL.value
+    assert res["statut_legal"] is None
+    mock_search.search.assert_not_called()
+    mock_sender.send_legal_response.assert_not_called()
+    mock_sender.send_text_message.assert_awaited_once()
+
