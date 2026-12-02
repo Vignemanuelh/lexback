@@ -86,3 +86,68 @@ async def test_admin_corpus_upload_valid_json():
         assert data["total_articles"] == 5
         assert data["created_articles"] == 5
 
+
+@pytest.mark.asyncio
+async def test_legal_public_endpoints_rate_limiting(monkeypatch):
+    """Vérifie le plafonnement HTTP 429 sans requête DB sur /ask, /ask/stream et /ask/multimodal."""
+    import io
+    from unittest.mock import AsyncMock, patch
+
+    from src.domain.schemas.rag import LegalArticleCitation, LegalQuestionResponse, LegalStatus
+    from src.presentation.rate_limit import _MEMORY_BUCKETS
+
+    _MEMORY_BUCKETS.clear()
+    monkeypatch.setattr(get_settings(), "RATE_LIMIT_LEGAL_PER_MIN", 2)
+
+    dummy_resp = LegalQuestionResponse(
+        interaction_id="uuid-rl-1",
+        statut_legal=LegalStatus.AUTORISE,
+        articles_cites=["Article 550"],
+        explication_vulgarisee="Réponse autorisée.",
+        conseil_pratique="Respectez les conditions.",
+        avertissement_legal="Outil de vulgarisation.",
+        necessite_escalade=False,
+        sources=[
+            LegalArticleCitation(
+                article_number="Article 550",
+                structure_title="Principes généraux",
+                content="Contenu",
+                relevance_score=0.95,
+            )
+        ],
+    )
+
+    try:
+        with (
+            patch(
+                "src.presentation.rate_limit._check_redis_limit",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "src.presentation.api.v1.router.AskLegalQuestionUseCase.execute",
+                new_callable=AsyncMock,
+                return_value=dummy_resp,
+            ),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                r1 = await ac.post("/api/v1/legal/ask", json={"question": "Est-ce légal ?"})
+                assert r1.status_code == 200
+
+                r2 = await ac.post(
+                    "/api/v1/legal/ask/stream", json={"question": "Puis-je filmer ?"}
+                )
+                assert r2.status_code == 200
+
+                r3 = await ac.post("/api/v1/legal/ask", json={"question": "Encore une question ?"})
+                assert r3.status_code == 429
+                assert "Trop de requêtes" in r3.json()["detail"]
+
+                r4 = await ac.post(
+                    "/api/v1/legal/ask/multimodal",
+                    files={"file": ("capture.png", io.BytesIO(b"\x89PNG\r\n\x1a\n"), "image/png")},
+                    data={"channel": "WEB"},
+                )
+                assert r4.status_code == 429
+    finally:
+        _MEMORY_BUCKETS.clear()

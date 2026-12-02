@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     OTP_TTL_MINUTES: int = 10
     RATE_LIMIT_AUTH_PER_MIN: int = 10
     RATE_LIMIT_INVITE_PER_MIN: int = 10
+    RATE_LIMIT_LEGAL_PER_MIN: int = 20
 
     # Amorçage sans mot de passe du tout premier super_admin (si la table users est vide)
     BOOTSTRAP_ADMIN_EMAIL: str = ""

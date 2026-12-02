@@ -1013,15 +1013,34 @@ class AuthService:
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> str | None:
-        """Envoie un lien court de réinitialisation si le compte existe et est vérifié."""
+        """Vérifie l'existence et l'état du compte en base puis envoie le lien de réinitialisation."""
         sec = await get_security_settings(session)
         clean_email = email.strip().lower()
         user = (
             await session.execute(select(User).where(func.lower(User.email) == clean_email))
         ).scalar_one_or_none()
 
-        if user is None or not user.is_active or user.email_verified_at is None:
-            return None
+        if user is None:
+            logger.warning(
+                "password_reset_unknown_email",
+                email_domain=clean_email.split("@")[-1] if "@" in clean_email else "",
+            )
+            raise AuthServiceError(
+                "Aucun compte n'est associé à cette adresse e-mail.",
+                status_code=404,
+            )
+        if not user.is_active:
+            logger.warning("password_reset_inactive_user", user_id=str(user.id))
+            raise AuthServiceError(
+                "Ce compte a été désactivé. Contactez un administrateur.",
+                status_code=403,
+            )
+        if user.email_verified_at is None:
+            logger.warning("password_reset_unverified_user", user_id=str(user.id))
+            raise AuthServiceError(
+                "Ce compte n'a pas encore été activé : utilisez votre lien d'invitation initial ou demandez son renvoi.",
+                status_code=409,
+            )
 
         raw_token, _ = await self._issue_auth_token(
             session,
@@ -1045,12 +1064,20 @@ class AuthService:
                 reset_url=reset_url,
                 expires_minutes=sec.password_reset_ttl_minutes,
             )
-        except EmailDeliveryError:
+        except EmailDeliveryError as exc:
             await session.rollback()
-            raise
+            logger.error("password_reset_email_failed", user_id=str(user.id), error=str(exc))
+            raise AuthServiceError(
+                "Impossible d'envoyer l'e-mail de réinitialisation pour le moment.",
+                status_code=503,
+            ) from exc
 
         await session.commit()
-        return reset_url if (delivery.get("status") == "simulated" and get_settings().ENVIRONMENT != "production") else None
+        return (
+            reset_url
+            if (delivery.get("status") == "simulated" and get_settings().ENVIRONMENT != "production")
+            else None
+        )
 
     async def admin_send_password_reset(
         self,

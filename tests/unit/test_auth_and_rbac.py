@@ -928,3 +928,136 @@ async def test_admin_send_password_reset_rolls_back_on_smtp_error():
     db.rollback.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_request_password_reset_checks_db_user_state_and_handles_smtp_error():
+    """Vérifie 404/403/409/503 et 200 sur AuthService.request_password_reset avant tout envoi SMTP."""
+    sec = _default_sec()
+    sender = MagicMock(spec=EmailSender)
+    sender.send_password_reset_email = AsyncMock(return_value={"status": "sent"})
+    service = AuthService(email_sender=sender)
+
+    def _mock_db(user_obj: User | None) -> AsyncMock:
+        db = AsyncMock()
+        db.add = MagicMock()
+        db.flush = AsyncMock()
+        db.commit = AsyncMock()
+        db.rollback = AsyncMock()
+        res_user = MagicMock()
+        res_user.scalar_one_or_none.return_value = user_obj
+        res_ok = MagicMock()
+        db.execute = AsyncMock(side_effect=[res_user, res_ok, res_ok])
+        return db
+
+    with patch(
+        "src.application.use_cases.auth_service.get_security_settings",
+        new_callable=AsyncMock,
+        return_value=sec,
+    ):
+        # 1. E-mail absent en base -> 404 sans envoi SMTP
+        with pytest.raises(AuthServiceError) as exc_404:
+            await service.request_password_reset(_mock_db(None), email="inconnu@lexbenin.bj")
+        assert exc_404.value.status_code == 404
+        sender.send_password_reset_email.assert_not_awaited()
+
+        # 2. Compte désactivé -> 403 sans envoi SMTP
+        inactive_user = _make_user(is_active=False, verified=True)
+        with pytest.raises(AuthServiceError) as exc_403:
+            await service.request_password_reset(
+                _mock_db(inactive_user), email=inactive_user.email
+            )
+        assert exc_403.value.status_code == 403
+        sender.send_password_reset_email.assert_not_awaited()
+
+        # 3. Compte créé mais invitation non encore acceptée (email_verified_at=None) -> 409
+        unverified_user = _make_user(is_active=True, verified=False)
+        with pytest.raises(AuthServiceError) as exc_409:
+            await service.request_password_reset(
+                _mock_db(unverified_user), email=unverified_user.email
+            )
+        assert exc_409.value.status_code == 409
+        sender.send_password_reset_email.assert_not_awaited()
+
+        # 4. Compte vérifié + erreur SMTP -> rollback + 503
+        verified_user = _make_user(is_active=True, verified=True)
+        sender.send_password_reset_email.side_effect = EmailDeliveryError("SMTP timeout")
+        db_err = _mock_db(verified_user)
+        with pytest.raises(AuthServiceError) as exc_503:
+            await service.request_password_reset(db_err, email=verified_user.email)
+        assert exc_503.value.status_code == 503
+        db_err.rollback.assert_awaited_once()
+        db_err.commit.assert_not_awaited()
+
+        # 5. Compte actif et vérifié + SMTP ok -> jeton émis, e-mail envoyé, commit
+        sender.send_password_reset_email.reset_mock()
+        sender.send_password_reset_email.side_effect = None
+        db_ok = _mock_db(verified_user)
+        await service.request_password_reset(db_ok, email=verified_user.email)
+        sender.send_password_reset_email.assert_awaited_once()
+        db_ok.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_password_reset_request_http_propagates_status_and_smtp_errors():
+    """Vérifie que POST /auth/password-reset/request ne masque plus les erreurs 404/409/503."""
+    from src.presentation.rate_limit import _MEMORY_BUCKETS
+
+    _MEMORY_BUCKETS.clear()
+    sec = _default_sec()
+    db = AsyncMock()
+    app.dependency_overrides[get_db_session] = lambda: db
+    try:
+        with (
+            patch(
+                "src.presentation.rate_limit.get_security_settings",
+                new_callable=AsyncMock,
+                return_value=sec,
+            ),
+            patch(
+                "src.presentation.rate_limit._check_redis_limit",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as ac:
+                with patch(
+                    "src.presentation.api.v1.auth_router.AuthService.request_password_reset",
+                    new_callable=AsyncMock,
+                    side_effect=AuthServiceError(
+                        "Aucun compte n'est associé à cette adresse e-mail.",
+                        status_code=404,
+                    ),
+                ):
+                    r_404 = await ac.post(
+                        "/api/v1/auth/password-reset/request",
+                        json={"email": "absent@lexbenin.bj"},
+                    )
+                    assert r_404.status_code == 404
+                    assert "Aucun compte" in r_404.json()["detail"]
+
+                with patch(
+                    "src.presentation.api.v1.auth_router.AuthService.request_password_reset",
+                    new_callable=AsyncMock,
+                    side_effect=RuntimeError("Unexpected SMTP crash"),
+                ):
+                    r_503 = await ac.post(
+                        "/api/v1/auth/password-reset/request",
+                        json={"email": "valid@lexbenin.bj"},
+                    )
+                    assert r_503.status_code == 503
+
+                with patch(
+                    "src.presentation.api.v1.auth_router.AuthService.request_password_reset",
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ):
+                    r_ok = await ac.post(
+                        "/api/v1/auth/password-reset/request",
+                        json={"email": "valid@lexbenin.bj"},
+                    )
+                    assert r_ok.status_code == 200
+                    assert "vient d'être envoyé" in r_ok.json()["message"]
+    finally:
+        _MEMORY_BUCKETS.clear()
+        app.dependency_overrides.clear()
+
+

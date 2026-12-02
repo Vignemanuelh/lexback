@@ -19,6 +19,7 @@ from src.application.guardrails.citation_guardrail import CitationGuardrail
 from src.application.guardrails.intent_classifier import precheck_obvious_intent
 from src.application.use_cases.ask_legal_question import AskLegalQuestionUseCase
 from src.application.use_cases.ingest_law import IngestLawUseCase
+from src.core.config import get_settings
 from src.core.database import get_db_session
 from src.core.security import utcnow_naive, verify_interaction_token
 from src.domain.entities.interaction import CitizenInteraction, LegalEscalation
@@ -41,6 +42,7 @@ from src.infrastructure.llm.gemini_client import GeminiClient
 from src.infrastructure.observability.langfuse_tracer import get_langfuse_tracer
 from src.infrastructure.search.hybrid_search import HybridSearchEngine
 from src.infrastructure.vision.analyzer import VisionAnalyzer
+from src.presentation.rate_limit import rate_limit_static
 from src.presentation.security import AuthContext, require_corpus_admin, require_roles
 
 logger = logging.getLogger(__name__)
@@ -59,10 +61,16 @@ def get_ask_use_case() -> AskLegalQuestionUseCase:
     )
 
 
+LEGAL_ASK_RATE_LIMIT = Depends(
+    rate_limit_static("legal_ask", lambda: get_settings().RATE_LIMIT_LEGAL_PER_MIN)
+)
+
+
 @router.post(
     "/ask",
     response_model=LegalQuestionResponse,
     summary="Poser une question juridique sur une action envisagée",
+    dependencies=[LEGAL_ASK_RATE_LIMIT],
 )
 async def ask_legal_question(
     request: LegalQuestionRequest,
@@ -82,6 +90,7 @@ async def ask_legal_question(
 @router.post(
     "/ask/stream",
     summary="Poser une question juridique avec réponse en flux continu (Server-Sent Events)",
+    dependencies=[LEGAL_ASK_RATE_LIMIT],
 )
 async def ask_legal_question_stream(
     request: LegalQuestionRequest,
@@ -188,6 +197,7 @@ async def ask_legal_question_stream(
     "/ask/multimodal",
     response_model=MultimodalQuestionResponse,
     summary="Interrogation citoyenne par note vocale ou capture d'écran",
+    dependencies=[LEGAL_ASK_RATE_LIMIT],
 )
 async def ask_multimodal(
     file: UploadFile = File(...),
