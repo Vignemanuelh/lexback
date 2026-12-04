@@ -10,6 +10,10 @@ sqladmin>=0.20.1
 alembic>=1.14.1
 google-genai>=3.6.1
 langfuse>=5.2.0
+# FastAPI importe opentelemetry._logs, deprecie dans opentelemetry-api 1.46.0+ (-W error en CI)
+opentelemetry-api>=1.45.0,<1.46.0
+opentelemetry-sdk>=1.45.0,<1.46.0
+opentelemetry-exporter-otlp-proto-http>=1.45.0,<1.46.0
 arq>=0.28.0
 redis>=5.2.1
 httpx>=0.28.1
