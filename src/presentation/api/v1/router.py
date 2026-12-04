@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,7 @@ from src.domain.entities.law import LawVersion, LegalArticle
 from src.domain.entities.user import User, UserRole
 from src.domain.schemas.rag import (
     CitizenFeedbackRequest,
+    ConversationMessage,
     EscalationItemResponse,
     EscalationRequest,
     EscalationUpdateRequest,
@@ -204,6 +206,7 @@ async def ask_multimodal(
     text_prompt: str | None = Form(None),
     channel: str = Form("WEB"),
     user_id: str = Form("web_citizen"),
+    history_json: str | None = Form(None),
     session: AsyncSession = Depends(get_db_session),
     use_case: AskLegalQuestionUseCase = Depends(get_ask_use_case),
 ):
@@ -290,10 +293,22 @@ async def ask_multimodal(
     if not question_text:
         question_text = "Analyse de conformité selon le Code du numérique du Bénin."
 
+    parsed_history: list[ConversationMessage] = []
+    if history_json and history_json.strip():
+        try:
+            raw_hist = json.loads(history_json)
+            if isinstance(raw_hist, list):
+                for item in raw_hist[-12:]:
+                    if isinstance(item, dict):
+                        parsed_history.append(ConversationMessage.model_validate(item))
+        except (ValueError, ValidationError):
+            parsed_history = []
+
     req = LegalQuestionRequest(
         question=question_text,
         user_id=user_id,
         channel=channel,
+        history=parsed_history,
     )
     try:
         result = await use_case.execute(session=session, request=req)
@@ -306,6 +321,8 @@ async def ask_multimodal(
 
     return MultimodalQuestionResponse(
         interaction_id=result.interaction_id,
+        interaction_token=result.interaction_token,
+        response_kind=result.response_kind,
         statut_legal=result.statut_legal,
         articles_cites=result.articles_cites,
         explication_vulgarisee=result.explication_vulgarisee,
@@ -313,6 +330,7 @@ async def ask_multimodal(
         avertissement_legal=result.avertissement_legal,
         necessite_escalade=result.necessite_escalade,
         sources=result.sources,
+        suggestions=result.suggestions,
         confidence_score=result.confidence_score,
         extracted_content=extracted_content,
         detected_media_type=detected_media,
