@@ -1,6 +1,23 @@
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class ConversationMessage(BaseModel):
+    """Message d'historique récent transmis pour maintenir le fil d'une conversation."""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=2000)
+    articles_cites: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("content")
+    @classmethod
+    def _strip_non_empty_content(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Le message d'historique ne peut pas être vide.")
+        return cleaned
 
 
 class LegalStatus(StrEnum):
@@ -73,6 +90,11 @@ class LegalQuestionRequest(BaseModel):
     )
     user_id: str | None = Field(None, description="Identifiant usager (anonymisé ou session web).")
     channel: str = Field("WEB", description="Canal d'origine: WEB ou WHATSAPP.")
+    history: list[ConversationMessage] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Historique récent de la conversation en cours (optionnel).",
+    )
 
     @field_validator("question")
     @classmethod

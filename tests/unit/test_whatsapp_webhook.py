@@ -399,3 +399,47 @@ async def test_process_whatsapp_greeting_sends_simple_text_without_verdict():
     mock_sender.send_legal_response.assert_not_called()
     mock_sender.send_text_message.assert_awaited_once()
 
+
+@pytest.mark.asyncio
+async def test_whatsapp_autre_question_records_conversation_reset_marker():
+    """Vérifie que le bouton 'Autre question' isole le prochain échange via conversation_reset."""
+    from src.domain.entities.interaction import CitizenInteraction
+
+    mock_sender = MagicMock()
+    mock_sender.send_text_message = AsyncMock(return_value={"status": "sent"})
+    use_case = ProcessWhatsAppMessageUseCase(
+        ask_use_case=MagicMock(),
+        whatsapp_sender=mock_sender,
+        transcriber=MagicMock(),
+        vision_analyzer=MagicMock(),
+    )
+
+    added_entities = []
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock(side_effect=lambda obj: added_entities.append(obj))
+    mock_session.commit = AsyncMock()
+
+    payload = {
+        "entry": [{
+            "changes": [{
+                "value": {
+                    "messages": [{
+                        "from": "22997112233",
+                        "type": "interactive",
+                        "interactive": {
+                            "button_reply": {"id": "autre_question", "title": "Autre question"}
+                        },
+                    }]
+                }
+            }]
+        }]
+    }
+
+    res = await use_case.execute(session=mock_session, payload=payload)
+    assert res["status"] == "prompted_new_question"
+    assert len(added_entities) == 1
+    assert isinstance(added_entities[0], CitizenInteraction)
+    assert added_entities[0].legal_status == "conversation_reset"
+    mock_session.commit.assert_awaited_once()
+    mock_sender.send_text_message.assert_awaited_once()
+
