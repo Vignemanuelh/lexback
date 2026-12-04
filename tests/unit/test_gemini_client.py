@@ -196,3 +196,61 @@ async def test_gemini_client_classify_intent_decision_model(monkeypatch):
     err_dec = await client.classify_intent("Bonjour monsieur ?")
     assert err_dec.kind == InteractionKind.LEGAL_ANALYSIS
     assert err_dec.source == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_gemini_client_contextualize_query_and_classify_with_history(monkeypatch):
+    """Vérifie la contextualisation de requête (LLM & repli) et le passage d'historique au classifieur."""
+    from types import SimpleNamespace
+
+    from src.core.config import Settings
+    from src.domain.schemas.rag import ConversationMessage
+    from src.infrastructure.llm import gemini_client as gc_module
+    from src.infrastructure.llm.retry import clear_model_cooldowns
+
+    clear_model_cooldowns()
+    monkeypatch.setattr(gc_module, "settings", Settings(_env_file=None))
+
+    history = [
+        ConversationMessage(
+            role="user",
+            content="Puis-je diffuser la photo d'un tiers sur WhatsApp ?",
+        ),
+        ConversationMessage(
+            role="assistant",
+            content="C'est interdit sans accord.",
+            articles_cites=["Article 552"],
+        ),
+    ]
+
+    # 1. Repli déterministe sans client GenAI configuré
+    offline_client = GeminiClient(api_key=None)
+    offline_client.client = None
+    rewritten_offline = await offline_client.contextualize_query("Et quelle peine ?", history)
+    assert "Et quelle peine ?" in rewritten_offline
+    assert "Article 552" in rewritten_offline
+
+    # 2. Reformulation Gemini avec historique + classify_intent avec history_context
+    client = GeminiClient(api_key="fake-key")
+    mock_genai_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = "« Quelle sanction pénale s'applique à la diffusion d'une photo sans accord (Article 552) ? »"
+    mock_genai_client.models.generate_content.return_value = mock_resp
+    client.client = mock_genai_client
+
+    rewritten = await client.contextualize_query("Et quelle peine ?", history)
+    assert rewritten == "Quelle sanction pénale s'applique à la diffusion d'une photo sans accord (Article 552) ?"
+
+    mock_decision_client = MagicMock()
+    mock_decision_client.decisions.create.return_value = SimpleNamespace(
+        answers={
+            "intent": SimpleNamespace(choice="legal_analysis", confidence=0.97),
+            "conversation_type": SimpleNamespace(choice="acknowledgement", confidence=0.6),
+        }
+    )
+    client.decision_client = mock_decision_client
+    await client.classify_intent("Et quelle peine ?", history_context="Citoyen: Photo WhatsApp")
+    decision_input = mock_decision_client.decisions.create.call_args.kwargs["input"]
+    assert "Contexte récent" in decision_input
+    assert "Et quelle peine ?" in decision_input
+    clear_model_cooldowns()

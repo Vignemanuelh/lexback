@@ -174,6 +174,24 @@ class ProcessWhatsAppMessageUseCase:
                     "user_hash": user_hash,
                 }
             elif button_id == "autre_question":
+                try:
+                    reset_row = CitizenInteraction(
+                        id=uuid.uuid4(),
+                        channel="WHATSAPP",
+                        user_hash=user_hash,
+                        raw_input="[NOUVELLE_CONVERSATION]",
+                        input_type="SYSTEM",
+                        normalized_query="",
+                        legal_status="conversation_reset",
+                        response_text="",
+                        cited_articles=[],
+                        confidence_score=1.0,
+                        is_escalated=False,
+                    )
+                    session.add(reset_row)
+                    await session.commit()
+                except Exception as exc:
+                    logger.warning(f"Impossible d'enregistrer le marqueur de réinitialisation WhatsApp: {exc}")
                 await self.whatsapp_sender.send_text_message(
                     recipient_phone=sender_phone,
                     text="Posez votre nouvelle question par écrit ou par note vocale.",

@@ -102,6 +102,10 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_DIMENSION: int = 768
 
+    # Mémoire conversationnelle multi-tours (Web & WhatsApp)
+    CONVERSATION_CONTEXT_MAX_TURNS: int = 6
+    CONVERSATION_CONTEXT_TTL_MINUTES: int = 120
+
     # Langfuse Observabilité
     LANGFUSE_PUBLIC_KEY: str = ""
     LANGFUSE_SECRET_KEY: str = ""

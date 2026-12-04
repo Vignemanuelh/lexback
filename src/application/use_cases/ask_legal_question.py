@@ -1,8 +1,10 @@
 import inspect
 import logging
 import uuid
+from datetime import timedelta
 
 from langfuse import observe
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.application.guardrails.citation_guardrail import CitationGuardrail
@@ -11,10 +13,11 @@ from src.application.guardrails.intent_classifier import (
     precheck_obvious_intent,
 )
 from src.core.config import get_settings
-from src.core.security import pseudonymize_identifier, sign_interaction_token
+from src.core.security import pseudonymize_identifier, sign_interaction_token, utcnow_naive
 from src.domain.entities.interaction import CitizenInteraction
 from src.domain.schemas.intent import IntentDecision, strip_leading_politeness
 from src.domain.schemas.rag import (
+    ConversationMessage,
     InteractionKind,
     LegalArticleCitation,
     LegalQuestionRequest,
@@ -22,12 +25,14 @@ from src.domain.schemas.rag import (
     LegalResponseSchema,
     LegalStatus,
 )
-from src.infrastructure.llm.gemini_client import GeminiClient
+from src.infrastructure.llm.gemini_client import GeminiClient, fallback_contextualize_query
 from src.infrastructure.observability.langfuse_tracer import LangfuseTracer, get_langfuse_tracer
 from src.infrastructure.search.hybrid_search import HybridSearchEngine
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+_GENERIC_ANON_USER_IDS = frozenset({"anonymous", "web_citizen", "guest", "default"})
 
 
 SYSTEM_INSTRUCTION = """Tu es LEXBENIN, l'assistant juridique d'information citoyenne sur le Code du numérique du Bénin.
@@ -40,11 +45,12 @@ RÈGLES D'OR DE COMPORTEMENT :
 4. ZONE GRISE & ABSENCE : Si la question ne trouve pas de réponse claire ou si aucun article fourni ne couvre la situation, déclare le statut 'zone grise', explique poliment l'ambiguïté et active 'necessite_escalade=true'.
 5. LANGAGE CITOYEN : Exprime-toi dans un français simple, bienveillant, clair et pédagogique, sans jargon juridique excessif.
 6. AVERTISSEMENT : Rappelle toujours que l'outil est informatif et ne remplace pas l'avis d'un avocat.
+7. CONTINUITÉ CONVERSATIONNELLE : Lorsque l'historique récent de la conversation est fourni, prends-le en compte pour comprendre les références implicites (« ça », « ce cas », « et si… », « quelle peine ») sans te contredire et sans répéter inutilement ton explication précédente.
 """
 
 
 class AskLegalQuestionUseCase:
-    """Cas d'usage principal orchestrant routage d'intention, recherche hybride, Gemini, garde-fous et Langfuse."""
+    """Cas d'usage principal orchestrant mémoire de session, routage d'intention, RAG hybride, Gemini, garde-fous et Langfuse."""
 
     def __init__(
         self,
@@ -61,7 +67,123 @@ class AskLegalQuestionUseCase:
     def _hash_user_id(self, user_id: str | None) -> str:
         return pseudonymize_identifier(user_id)
 
-    async def _resolve_intent(self, question: str) -> IntentDecision:
+    @staticmethod
+    def _has_isolated_user_session(
+        request: LegalQuestionRequest,
+        prehashed_user_hash: str | None,
+    ) -> bool:
+        """Vérifie que l'identifiant permet d'isoler une conversation sans mélanger deux citoyens."""
+        if prehashed_user_hash:
+            return True
+        raw_uid = (request.user_id or "").strip()
+        return len(raw_uid) >= 8 and raw_uid.lower() not in _GENERIC_ANON_USER_IDS
+
+    @staticmethod
+    def _format_history_context(history: list[ConversationMessage]) -> str:
+        """Formate l'historique récent en fil chronologique lisible pour l'intention et la génération."""
+        max_msgs = max(2, settings.CONVERSATION_CONTEXT_MAX_TURNS * 2)
+        lines: list[str] = []
+        for msg in history[-max_msgs:]:
+            speaker = "Citoyen" if msg.role == "user" else "LexBénin"
+            art_tag = (
+                f" [Articles : {', '.join(msg.articles_cites[:5])}]"
+                if msg.role == "assistant" and msg.articles_cites
+                else ""
+            )
+            lines.append(f"- {speaker}{art_tag} : {msg.content[:800]}")
+        return "\n".join(lines)
+
+    async def _load_conversation_history(
+        self,
+        session: AsyncSession,
+        request: LegalQuestionRequest,
+        user_hash: str,
+        prehashed_user_hash: str | None,
+    ) -> list[ConversationMessage]:
+        """Charge l'historique récent depuis PostgreSQL (par session/utilisateur isolé) ou repli client."""
+        max_turns = max(1, settings.CONVERSATION_CONTEXT_MAX_TURNS)
+        max_msgs = max_turns * 2
+        db_history: list[ConversationMessage] = []
+
+        if self._has_isolated_user_session(request, prehashed_user_hash):
+            cutoff = utcnow_naive() - timedelta(minutes=settings.CONVERSATION_CONTEXT_TTL_MINUTES)
+            try:
+                stmt = (
+                    select(CitizenInteraction)
+                    .where(
+                        CitizenInteraction.user_hash == user_hash,
+                        CitizenInteraction.channel == request.channel,
+                        CitizenInteraction.created_at >= cutoff,
+                    )
+                    .order_by(CitizenInteraction.created_at.desc())
+                    .limit(max_turns + 4)
+                )
+                query_result = await session.execute(stmt)
+                rows: list | tuple = []
+                if hasattr(query_result, "scalars"):
+                    scalars_fn = query_result.scalars
+                    if not inspect.iscoroutinefunction(scalars_fn):
+                        scalars_obj = scalars_fn()
+                        if inspect.iscoroutine(scalars_obj):
+                            scalars_obj.close()
+                        elif hasattr(scalars_obj, "all") and not inspect.iscoroutinefunction(
+                            scalars_obj.all
+                        ):
+                            raw_rows = scalars_obj.all()
+                            if inspect.iscoroutine(raw_rows):
+                                raw_rows.close()
+                            elif isinstance(raw_rows, (list, tuple)):
+                                rows = raw_rows
+                if rows:
+                    chronological_rows: list[CitizenInteraction] = []
+                    for row in rows:
+                        if not isinstance(row, CitizenInteraction):
+                            continue
+                        if row.legal_status == "conversation_reset":
+                            break
+                        chronological_rows.append(row)
+                        if len(chronological_rows) >= max_turns:
+                            break
+
+                    for row in reversed(chronological_rows):
+                        raw_in = (row.raw_input or "").strip()
+                        resp_txt = (row.response_text or "").strip()
+                        if raw_in:
+                            db_history.append(
+                                ConversationMessage(
+                                    role="user",
+                                    content=raw_in[:1200],
+                                )
+                            )
+                        if resp_txt:
+                            cited = (
+                                [str(a) for a in row.cited_articles if a][:10]
+                                if isinstance(row.cited_articles, list)
+                                else []
+                            )
+                            db_history.append(
+                                ConversationMessage(
+                                    role="assistant",
+                                    content=resp_txt[:1200],
+                                    articles_cites=cited,
+                                )
+                            )
+            except Exception as exc:
+                logger.warning("Chargement historique DB ignoré (%s): %s", type(exc).__name__, exc)
+
+        if db_history:
+            return db_history[-max_msgs:]
+
+        if request.history:
+            return list(request.history[-max_msgs:])
+
+        return []
+
+    async def _resolve_intent(
+        self,
+        question: str,
+        history_context: str | None = None,
+    ) -> IntentDecision:
         """Détermine l'intention via pré-filtre rapide puis modèle gemini-decision-1."""
         obvious = precheck_obvious_intent(question)
         if obvious is not None:
@@ -71,12 +193,27 @@ class AskLegalQuestionUseCase:
             trace_id="",
             name="intent_decision",
             span_type="guardrail",
-            inputs={"query": question},
+            inputs={"query": question, "has_history": bool(history_context)},
             metadata={"model": settings.GEMINI_DECISION_MODEL},
         )
         classify_fn = getattr(self.gemini_client, "classify_intent", None)
         if callable(classify_fn):
-            maybe_decision = classify_fn(question)
+            accepts_history = False
+            if history_context:
+                try:
+                    sig = inspect.signature(classify_fn)
+                    accepts_history = "history_context" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_history = False
+
+            maybe_decision = (
+                classify_fn(question, history_context=history_context)
+                if history_context and accepts_history
+                else classify_fn(question)
+            )
+
             if inspect.isawaitable(maybe_decision):
                 awaited = await maybe_decision
                 if isinstance(awaited, IntentDecision):
@@ -101,6 +238,28 @@ class AskLegalQuestionUseCase:
             outputs={"kind": fallback.kind.value, "source": fallback.source},
         )
         return fallback
+
+    async def _contextualize_search_query(
+        self,
+        query: str,
+        history: list[ConversationMessage],
+    ) -> str:
+        """Transforme une question de suivi en requête autonome exploitable par HybridSearchEngine."""
+        if not history:
+            return query
+
+        contextualize_fn = getattr(self.gemini_client, "contextualize_query", None)
+        if callable(contextualize_fn):
+            try:
+                maybe_rewritten = contextualize_fn(question=query, history=history)
+                if inspect.isawaitable(maybe_rewritten):
+                    awaited = await maybe_rewritten
+                    if isinstance(awaited, str) and awaited.strip():
+                        return awaited.strip()
+            except Exception as exc:
+                logger.warning("Repli reformulation suite erreur client Gemini : %s", exc)
+
+        return fallback_contextualize_query(query, history)
 
     async def _persist_interaction(
         self,
@@ -143,11 +302,20 @@ class AskLegalQuestionUseCase:
         request: LegalQuestionRequest,
         prehashed_user_hash: str | None = None,
     ) -> LegalQuestionResponse:
-        """Exécute l'orchestration de bout en bout."""
+        """Exécute l'orchestration de bout en bout avec mémoire conversationnelle."""
         resolved_user_hash = prehashed_user_hash or self._hash_user_id(request.user_id)
 
-        # 0. Routage d'intention (pré-filtre < 1 ms + gemini-decision-1)
-        decision = await self._resolve_intent(request.question)
+        # 0.bis Chargement de l'historique conversationnel récent (isolé par session/usager)
+        history = await self._load_conversation_history(
+            session=session,
+            request=request,
+            user_hash=resolved_user_hash,
+            prehashed_user_hash=prehashed_user_hash,
+        )
+        history_context = self._format_history_context(history) if history else None
+
+        # 0. Routage d'intention (pré-filtre < 1 ms + gemini-decision-1 contextualisé)
+        decision = await self._resolve_intent(request.question, history_context=history_context)
         if decision.kind != InteractionKind.LEGAL_ANALYSIS:
             reply_text, suggestions = build_non_legal_reply(decision)
             resolved_id, token = await self._persist_interaction(
@@ -177,17 +345,27 @@ class AskLegalQuestionUseCase:
             )
 
         effective_query = decision.cleaned_query or strip_leading_politeness(request.question)
+        search_query = (
+            await self._contextualize_search_query(effective_query, history)
+            if history
+            else effective_query
+        )
 
         # 1. Recherche documentaire hybride
         search_span = self.tracer.start_span(
             trace_id="",
             name="hybrid_search",
             span_type="retriever",
-            inputs={"query": effective_query, "top_k": 4},
+            inputs={
+                "query": search_query,
+                "raw_query": effective_query,
+                "history_turns": len(history) // 2,
+                "top_k": 4,
+            },
         )
         search_results = await self.search_engine.search(
             session=session,
-            query=effective_query,
+            query=search_query,
             top_k=4,
         )
         self.tracer.end_span(
@@ -236,7 +414,20 @@ class AskLegalQuestionUseCase:
             is_valid = True
         else:
             context_text = "\n\n---\n\n".join(context_blocks)
-            prompt = f"""QUESTION DU CITOYEN :
+            if history_context:
+                prompt = f"""HISTORIQUE RÉCENT DE LA CONVERSATION :
+{history_context}
+
+NOUVEAU MESSAGE DU CITOYEN :
+{request.question}
+
+DOCUMENTS JURIDIQUES OFFICIELS EXTRAITS :
+{context_text}
+
+Rédige ta réponse structurée en respectant scrupuleusement les règles, la continuité de la conversation et le format JSON requis.
+"""
+            else:
+                prompt = f"""QUESTION DU CITOYEN :
 {request.question}
 
 DOCUMENTS JURIDIQUES OFFICIELS EXTRAITS :
@@ -292,7 +483,7 @@ Rédige ta réponse structurée en respectant scrupuleusement les règles et le 
             session=session,
             request=request,
             user_hash=resolved_user_hash,
-            normalized_query=effective_query,
+            normalized_query=search_query,
             legal_status_value=schema_resp.statut_legal.value,
             response_text=schema_resp.explication_vulgarisee,
             cited_articles=schema_resp.articles_cites,
