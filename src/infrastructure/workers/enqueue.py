@@ -92,3 +92,32 @@ async def enqueue_tts_job(
     except Exception as e:
         logger.error("erreur_enfilement_job_tts", erreur=str(e))
         return None
+
+
+async def enqueue_corpus_embeddings_job(
+    law_version_id: str,
+    pool: ArqRedis | None = None,
+) -> bool:
+    """Enfile le calcul asynchrone des embeddings pgvector d'une loi via Arq/Redis."""
+    redis = pool or await get_redis_pool()
+    if not redis:
+        logger.warning(
+            "job_embeddings_redis_hors_ligne",
+            law_version_id=law_version_id,
+        )
+        return False
+
+    try:
+        job = await redis.enqueue_job(
+            "compute_law_version_embeddings",
+            law_version_id=law_version_id,
+        )
+        logger.info(
+            "job_embeddings_enfile",
+            job_id=job.job_id if job else None,
+            law_version_id=law_version_id,
+        )
+        return True
+    except Exception as e:
+        logger.error("erreur_enfilement_job_embeddings", erreur=str(e), exc_info=True)
+        return False

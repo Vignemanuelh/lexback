@@ -121,6 +121,7 @@ class Settings(BaseSettings):
 
     # Multimodal & Médias
     MAX_MEDIA_SIZE_MB: int = 16
+    MAX_CORPUS_PDF_SIZE_MB: int = 20
     TEMP_MEDIA_DIR: str = "/tmp"
 
     def get_cors_origins(self) -> list[str]:

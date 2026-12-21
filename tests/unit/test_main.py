@@ -46,7 +46,7 @@ async def test_admin_corpus_upload_invalid_extension():
             "/api/v1/legal/admin/corpus/upload", files=files, headers={"X-API-Key": "test-admin-key"}
         )
     assert res.status_code == 400
-    assert "Seuls les fichiers .json" in res.json()["detail"]
+    assert "Seuls les fichiers .pdf" in res.json()["detail"]
 
 
 @pytest.mark.asyncio

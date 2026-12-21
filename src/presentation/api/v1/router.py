@@ -5,7 +5,7 @@ import logging
 import os
 import tempfile
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -24,8 +24,14 @@ from src.core.config import get_settings
 from src.core.database import get_db_session
 from src.core.security import utcnow_naive, verify_interaction_token
 from src.domain.entities.interaction import CitizenInteraction, LegalEscalation
-from src.domain.entities.law import LawVersion, LegalArticle
-from src.domain.entities.user import User, UserRole
+from src.domain.entities.law import ArticleEmbedding, LawVersion, LegalArticle
+from src.domain.entities.user import AuditLog, User, UserRole
+from src.domain.schemas.corpus import (
+    CorpusPreviewResponse,
+    CorpusUploadResponse,
+    LawVersionSummarySchema,
+    LawVersionUpdateRequest,
+)
 from src.domain.schemas.rag import (
     CitizenFeedbackRequest,
     ConversationMessage,
@@ -44,6 +50,8 @@ from src.infrastructure.llm.gemini_client import GeminiClient
 from src.infrastructure.observability.langfuse_tracer import get_langfuse_tracer
 from src.infrastructure.search.hybrid_search import HybridSearchEngine
 from src.infrastructure.vision.analyzer import VisionAnalyzer
+from src.infrastructure.workers.enqueue import enqueue_corpus_embeddings_job
+from src.infrastructure.workers.tasks import compute_law_version_embeddings
 from src.presentation.rate_limit import rate_limit_static
 from src.presentation.security import AuthContext, require_corpus_admin, require_roles
 
@@ -850,49 +858,231 @@ async def get_faq():
     ]
 
 
+def _parse_optional_iso_date(raw_value: str | None) -> date | None:
+    if not raw_value or not raw_value.strip():
+        return None
+    try:
+        return date.fromisoformat(raw_value.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Format de date invalide : '{raw_value}' (attendu AAAA-MM-JJ).",
+        ) from exc
+
+
+def _validate_corpus_extension(filename: str | None) -> str:
+    lower = (filename or "").lower()
+    if lower.endswith(".pdf"):
+        return ".pdf"
+    if lower.endswith(".json"):
+        return ".json"
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Seuls les fichiers .pdf (ou .json structurés en mode avancé) sont acceptés pour l'ingestion.",
+    )
+
+
 @router.post(
-    "/admin/corpus/upload",
-    summary="Charger ou mettre à jour un corpus de loi (format JSON structuré)",
+    "/admin/corpus/preview",
+    response_model=CorpusPreviewResponse,
+    summary="Prévisualiser un corpus de loi PDF ou JSON sans écrire en base",
     tags=["Administration Corpus"],
     dependencies=[Depends(require_corpus_admin)],
 )
-async def upload_corpus(
+async def preview_corpus(
     file: UploadFile = File(...),
-    session: AsyncSession = Depends(get_db_session),
 ):
-    """Permet à un administrateur d'ingérer une nouvelle version du Code sans intervention serveur (Section 4.3 CdC)."""
-    if not file.filename or not file.filename.endswith(".json"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Seuls les fichiers .json structurés sont acceptés pour l'ingestion.",
-        )
+    """Extrait à blanc les métadonnées, la hiérarchie et un échantillon des articles d'un PDF ou JSON."""
+    suffix = _validate_corpus_extension(file.filename)
+    settings = get_settings()
+    max_bytes = settings.MAX_CORPUS_PDF_SIZE_MB * 1024 * 1024
 
     content = await file.read()
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Le fichier dépasse la taille maximale autorisée ({settings.MAX_CORPUS_PDF_SIZE_MB} Mo).",
+        )
+
     tmp_path = ""
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(
+        prefix="lexbenin_corpus_", suffix=suffix, delete=False
+    ) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
+
+    try:
+        use_case = IngestLawUseCase(gemini_client=GeminiClient())
+        if suffix == ".pdf":
+            preview = await use_case.preview_from_pdf(
+                pdf_path=Path(tmp_path),
+                filename=file.filename or "loi.pdf",
+            )
+        else:
+            preview = await use_case.preview_from_json(
+                json_path=Path(tmp_path),
+                filename=file.filename or "corpus.json",
+            )
+        return CorpusPreviewResponse.model_validate(preview)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
+    except Exception as e:
+        logger.error("Erreur lors de la prévisualisation du corpus: %s", e, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Erreur d'analyse du document : {e!s}",
+        ) from e
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+@router.post(
+    "/admin/corpus/upload",
+    response_model=CorpusUploadResponse,
+    summary="Charger ou mettre à jour un corpus de loi (PDF automatique ou JSON avancé)",
+    tags=["Administration Corpus"],
+)
+async def upload_corpus(
+    file: UploadFile = File(...),
+    code_name: str | None = Form(default=None),
+    official_reference: str | None = Form(default=None),
+    promulgation_date: str | None = Form(default=None),
+    effective_date: str | None = Form(default=None),
+    notes: str | None = Form(default=None),
+    mode: str = Form(default="new_version"),
+    target_law_version_id: str | None = Form(default=None),
+    replace_same_code: bool = Form(default=True),
+    activate: bool = Form(default=True),
+    compute_embeddings: bool = Form(default=True),
+    auth: AuthContext | None = Depends(require_corpus_admin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Ingère une nouvelle loi (PDF) ou un fichier JSON structuré avec calcul asynchrone des embeddings."""
+    suffix = _validate_corpus_extension(file.filename)
+    settings = get_settings()
+    max_bytes = settings.MAX_CORPUS_PDF_SIZE_MB * 1024 * 1024
+
+    content = await file.read()
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Le fichier dépasse la taille maximale autorisée ({settings.MAX_CORPUS_PDF_SIZE_MB} Mo).",
+        )
+
+    parsed_promulgation = _parse_optional_iso_date(promulgation_date)
+    parsed_effective = _parse_optional_iso_date(effective_date)
+    target_uuid: uuid.UUID | None = None
+    if mode == "amend_version" and target_law_version_id:
+        try:
+            target_uuid = uuid.UUID(target_law_version_id.strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Identifiant de la version de loi cible invalide.",
+            ) from exc
+
+    tmp_path = ""
+    with tempfile.NamedTemporaryFile(
+        prefix="lexbenin_corpus_", suffix=suffix, delete=False
+    ) as tmp:
         tmp.write(content)
         tmp_path = tmp.name
 
     try:
         gemini_client = GeminiClient()
         use_case = IngestLawUseCase(gemini_client=gemini_client)
-        report = await use_case.ingest_from_json(
-            session=session,
-            json_path=Path(tmp_path),
-            compute_embeddings=False,
+        if suffix == ".pdf":
+            report = await use_case.ingest_from_pdf(
+                session=session,
+                pdf_path=Path(tmp_path),
+                filename=file.filename or "loi.pdf",
+                code_name=code_name,
+                official_reference=official_reference,
+                promulgation_date=parsed_promulgation,
+                effective_date=parsed_effective,
+                notes=notes,
+                compute_embeddings=False,
+                is_active=activate,
+                replace_same_code=replace_same_code,
+                target_law_version_id=target_uuid,
+            )
+        else:
+            report = await use_case.ingest_from_json(
+                session=session,
+                json_path=Path(tmp_path),
+                code_name=(code_name or "").strip() or "Code du numérique",
+                official_reference=(official_reference or "").strip()
+                or "Loi 2017-20 modifiée 2020-35",
+                promulgation_date=parsed_promulgation or date(2018, 4, 20),
+                effective_date=parsed_effective or date(2021, 1, 6),
+                notes=notes,
+                compute_embeddings=False,
+            )
+
+        # Journalisation d'audit
+        if auth is not None and auth.user is not None:
+            session.add(
+                AuditLog(
+                    event_type="corpus_uploaded",
+                    actor_user_id=auth.user.id,
+                    actor_email=auth.user.email,
+                    details={
+                        "filename": file.filename,
+                        "source_format": suffix.lstrip("."),
+                        "mode": mode,
+                        "law_version_id": str(report.law_version_id),
+                        "official_reference": report.official_reference,
+                        "total_articles": report.total_articles,
+                        "created_articles": report.created_articles,
+                        "updated_articles": report.updated_articles,
+                        "used_ocr": report.used_ocr,
+                    },
+                )
+            )
+            await session.commit()
+
+        embeddings_queued = False
+        embeddings_status: str = "skipped"
+        if compute_embeddings and report.law_version_id:
+            enqueued = await enqueue_corpus_embeddings_job(str(report.law_version_id))
+            if enqueued:
+                embeddings_queued = True
+                embeddings_status = "queued"
+            elif settings.ENVIRONMENT != "production":
+                # Repli dev local lorsque Redis/Arq n'est pas lancé
+                asyncio.create_task(
+                    compute_law_version_embeddings({}, str(report.law_version_id))
+                )
+                embeddings_queued = True
+                embeddings_status = "queued"
+
+        return CorpusUploadResponse(
+            status="success",
+            law_version_id=str(report.law_version_id),
+            code_name=report.code_name,
+            official_reference=report.official_reference,
+            total_articles=report.total_articles,
+            created_articles=report.created_articles,
+            updated_articles=report.updated_articles,
+            total_structures=report.total_structures,
+            created_structures=report.created_structures,
+            embeddings_status=embeddings_status,  # type: ignore[arg-type]
+            embeddings_queued=embeddings_queued,
+            used_ocr=report.used_ocr,
+            warnings=report.warnings,
         )
-        return {
-            "status": "success",
-            "code_name": report.code_name,
-            "official_reference": report.official_reference,
-            "total_articles": report.total_articles,
-            "created_articles": report.created_articles,
-            "updated_articles": report.updated_articles,
-            "total_structures": report.total_structures,
-            "created_structures": report.created_structures,
-        }
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
     except Exception as e:
-        logger.error(f"Erreur lors de l'ingestion du corpus: {e}", exc_info=True)
+        logger.error("Erreur lors de l'ingestion du corpus: %s", e, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Erreur d'ingestion : {e!s}",
@@ -901,4 +1091,165 @@ async def upload_corpus(
         if tmp_path and os.path.exists(tmp_path):
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
+
+
+@router.get(
+    "/admin/corpus/versions",
+    response_model=list[LawVersionSummarySchema],
+    summary="Lister les versions de lois et leur progression d'embeddings",
+    tags=["Administration Corpus"],
+    dependencies=[Depends(require_corpus_admin)],
+)
+async def list_corpus_versions(
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Retourne toutes les versions de lois enregistrées avec leurs compteurs d'articles et vecteurs."""
+    stmt = select(LawVersion).order_by(LawVersion.is_active.desc(), LawVersion.created_at.desc())
+    res = await session.execute(stmt)
+    versions = list(res.scalars().all())
+    if not versions:
+        return []
+
+    version_ids = [v.id for v in versions]
+    articles_stmt = (
+        select(LegalArticle.law_version_id, func.count(LegalArticle.id))
+        .where(LegalArticle.law_version_id.in_(version_ids))
+        .group_by(LegalArticle.law_version_id)
+    )
+    articles_counts = dict((await session.execute(articles_stmt)).all())
+
+    embeddings_stmt = (
+        select(LegalArticle.law_version_id, func.count(func.distinct(ArticleEmbedding.article_id)))
+        .join(ArticleEmbedding, ArticleEmbedding.article_id == LegalArticle.id)
+        .where(LegalArticle.law_version_id.in_(version_ids))
+        .group_by(LegalArticle.law_version_id)
+    )
+    embeddings_counts = dict((await session.execute(embeddings_stmt)).all())
+
+    return [
+        LawVersionSummarySchema(
+            id=str(v.id),
+            code_name=v.code_name,
+            official_reference=v.official_reference,
+            promulgation_date=v.promulgation_date.isoformat() if v.promulgation_date else None,
+            effective_date=v.effective_date.isoformat() if v.effective_date else None,
+            is_active=v.is_active,
+            notes=v.notes,
+            created_at=v.created_at.isoformat() if v.created_at else "",
+            articles_count=int(articles_counts.get(v.id, 0)),
+            embeddings_count=int(embeddings_counts.get(v.id, 0)),
+        )
+        for v in versions
+    ]
+
+
+@router.patch(
+    "/admin/corpus/versions/{version_id}",
+    response_model=LawVersionSummarySchema,
+    summary="Activer ou désactiver une version de loi",
+    tags=["Administration Corpus"],
+)
+async def update_corpus_version(
+    version_id: uuid.UUID,
+    payload: LawVersionUpdateRequest,
+    auth: AuthContext | None = Depends(require_corpus_admin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Permet à un administrateur d'activer ou d'archiver une version de loi."""
+    stmt = select(LawVersion).where(LawVersion.id == version_id)
+    res = await session.execute(stmt)
+    law_version = res.scalars().first()
+    if law_version is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Version de loi introuvable.",
+        )
+
+    law_version.is_active = payload.is_active
+    if auth is not None and auth.user is not None:
+        session.add(
+            AuditLog(
+                event_type="corpus_uploaded",
+                actor_user_id=auth.user.id,
+                actor_email=auth.user.email,
+                details={
+                    "action": "toggle_active",
+                    "law_version_id": str(law_version.id),
+                    "official_reference": law_version.official_reference,
+                    "is_active": law_version.is_active,
+                },
+            )
+        )
+    await session.commit()
+    await session.refresh(law_version)
+
+    articles_count = int(
+        (
+            await session.execute(
+                select(func.count(LegalArticle.id)).where(
+                    LegalArticle.law_version_id == law_version.id
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    embeddings_count = int(
+        (
+            await session.execute(
+                select(func.count(func.distinct(ArticleEmbedding.article_id)))
+                .join(LegalArticle, ArticleEmbedding.article_id == LegalArticle.id)
+                .where(LegalArticle.law_version_id == law_version.id)
+            )
+        ).scalar()
+        or 0
+    )
+    return LawVersionSummarySchema(
+        id=str(law_version.id),
+        code_name=law_version.code_name,
+        official_reference=law_version.official_reference,
+        promulgation_date=(
+            law_version.promulgation_date.isoformat() if law_version.promulgation_date else None
+        ),
+        effective_date=(
+            law_version.effective_date.isoformat() if law_version.effective_date else None
+        ),
+        is_active=law_version.is_active,
+        notes=law_version.notes,
+        created_at=law_version.created_at.isoformat() if law_version.created_at else "",
+        articles_count=articles_count,
+        embeddings_count=embeddings_count,
+    )
+
+
+@router.post(
+    "/admin/corpus/versions/{version_id}/reindex",
+    summary="Relancer le calcul asynchrone des embeddings manquants d'une version de loi",
+    tags=["Administration Corpus"],
+    dependencies=[Depends(require_corpus_admin)],
+)
+async def reindex_corpus_version(
+    version_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Enfile la tâche Arq de calcul des embeddings manquants pour la version demandée."""
+    stmt = select(LawVersion).where(LawVersion.id == version_id)
+    res = await session.execute(stmt)
+    law_version = res.scalars().first()
+    if law_version is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Version de loi introuvable.",
+        )
+
+    settings = get_settings()
+    enqueued = await enqueue_corpus_embeddings_job(str(law_version.id))
+    if not enqueued and settings.ENVIRONMENT != "production":
+        asyncio.create_task(compute_law_version_embeddings({}, str(law_version.id)))
+        enqueued = True
+
+    return {
+        "status": "queued" if enqueued else "skipped",
+        "law_version_id": str(law_version.id),
+        "embeddings_queued": enqueued,
+    }
 
