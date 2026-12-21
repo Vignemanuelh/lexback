@@ -10,6 +10,7 @@ from src.core.config import get_settings
 from src.infrastructure.audio.synthesizer import SpeechSynthesizer
 from src.infrastructure.workers.tasks import (
     cleanup_old_temp_files,
+    compute_law_version_embeddings,
     generate_speech_tts,
     process_async_whatsapp_media,
 )
@@ -36,6 +37,7 @@ class WorkerSettings:
         process_async_whatsapp_media,
         generate_speech_tts,
         cleanup_old_temp_files,
+        compute_law_version_embeddings,
     ]
     cron_jobs = [
         cron(cast(Any, cleanup_old_temp_files), hour=3, minute=0),
@@ -44,6 +46,6 @@ class WorkerSettings:
     on_startup = startup
     on_shutdown = shutdown
     max_jobs = 10
-    job_timeout = 300
+    job_timeout = 900
     retry_jobs = True
     max_tries = 3

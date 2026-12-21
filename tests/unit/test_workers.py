@@ -66,10 +66,10 @@ async def test_cleanup_old_temp_files(tmp_path):
 
 def test_worker_settings_configuration():
     """Vérifie que la configuration du worker respecte les spécifications Arq."""
-    assert len(WorkerSettings.functions) == 3
+    assert len(WorkerSettings.functions) == 4
     assert len(WorkerSettings.cron_jobs) == 1
     assert WorkerSettings.max_jobs == 10
-    assert WorkerSettings.job_timeout == 300
+    assert WorkerSettings.job_timeout == 900
     assert WorkerSettings.retry_jobs is True
 
 

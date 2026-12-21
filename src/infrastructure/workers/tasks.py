@@ -3,12 +3,16 @@
 import glob
 import os
 import time
+import uuid
 from typing import Any
 
 import structlog
 
+from src.application.use_cases.ingest_law import IngestLawUseCase
 from src.core.config import get_settings
+from src.core.database import async_session_factory
 from src.infrastructure.audio.synthesizer import SpeechSynthesizer
+from src.infrastructure.llm.gemini_client import GeminiClient
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
@@ -92,6 +96,8 @@ async def cleanup_old_temp_files(
         os.path.join(temp_dir, "lexbenin_*.jpg"),
         os.path.join(temp_dir, "lexbenin_*.png"),
         os.path.join(temp_dir, "tmp*.ogg"),
+        os.path.join(temp_dir, "lexbenin_corpus_*.pdf"),
+        os.path.join(temp_dir, "lexbenin_corpus_*.json"),
     ]
 
     for pattern in patterns:
@@ -110,3 +116,42 @@ async def cleanup_old_temp_files(
 
     logger.info("worker_nettoyage_fichiers_temporaires", fichiers_supprimes=cleaned_count)
     return {"cleaned_files": cleaned_count}
+
+
+async def compute_law_version_embeddings(
+    _ctx: dict[str, Any],
+    law_version_id: str,
+) -> dict[str, Any]:
+    """Calcule en arrière-plan les embeddings pgvector manquants pour une version de loi."""
+    logger.info("worker_debut_embeddings_corpus", law_version_id=law_version_id)
+    try:
+        version_uuid = uuid.UUID(law_version_id)
+        use_case = IngestLawUseCase(gemini_client=GeminiClient())
+        async with async_session_factory() as session:
+            computed = await use_case.compute_missing_embeddings(
+                session=session,
+                law_version_id=version_uuid,
+                batch_size=25,
+            )
+        logger.info(
+            "worker_fin_embeddings_corpus",
+            law_version_id=law_version_id,
+            embeddings_computed=computed,
+        )
+        return {
+            "status": "success",
+            "law_version_id": law_version_id,
+            "embeddings_computed": computed,
+        }
+    except Exception as exc:
+        logger.error(
+            "worker_erreur_embeddings_corpus",
+            law_version_id=law_version_id,
+            erreur=str(exc),
+            exc_info=True,
+        )
+        return {
+            "status": "error",
+            "law_version_id": law_version_id,
+            "error": str(exc),
+        }

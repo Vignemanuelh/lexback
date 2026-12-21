@@ -2,12 +2,12 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import get_settings
@@ -16,6 +16,10 @@ from src.domain.entities.law import (
     LawVersion,
     LegalArticle,
     LegalStructure,
+)
+from src.infrastructure.ingestion.pdf_parser import (
+    extract_text_from_pdf,
+    parse_benin_law_text,
 )
 from src.infrastructure.llm.gemini_client import GeminiClient
 
@@ -45,6 +49,8 @@ class IngestionReport:
     total_structures: int
     created_structures: int
     embeddings_computed: int
+    used_ocr: bool = False
+    warnings: list[str] = field(default_factory=list)
 
 
 def parse_structure_component(
@@ -130,6 +136,147 @@ class IngestLawUseCase:
         logger.info(f"{len(parsed_articles)} articles découpés depuis le texte brut.")
         return parsed_articles
 
+    async def preview_from_pdf(
+        self,
+        pdf_path: str | Path,
+        filename: str = "",
+    ) -> dict[str, Any]:
+        """Analyse un fichier PDF à blanc (aucune écriture en base) pour prévisualisation admin."""
+        extraction = await extract_text_from_pdf(pdf_path, gemini_client=self.gemini_client)
+        parsed = parse_benin_law_text(
+            extraction.text,
+            filename=filename or Path(pdf_path).name,
+            initial_warnings=extraction.warnings,
+        )
+        samples = [
+            {
+                "article_number": str(art["article_number"]),
+                "title": art.get("title"),
+                "excerpt": str(art.get("full_content") or "")[:360],
+                "hierarchy_path": str((art.get("hierarchy") or {}).get("path") or ""),
+            }
+            for art in parsed.articles[:5]
+        ]
+        return {
+            "source_format": "pdf",
+            "detected_code_name": parsed.detected_code_name,
+            "detected_official_reference": parsed.detected_official_reference,
+            "detected_promulgation_date": (
+                parsed.detected_promulgation_date.isoformat()
+                if parsed.detected_promulgation_date
+                else None
+            ),
+            "page_count": extraction.page_count,
+            "used_ocr": extraction.used_ocr,
+            "total_articles": len(parsed.articles),
+            "total_structures": parsed.total_structures,
+            "warnings": parsed.warnings,
+            "sample_articles": samples,
+        }
+
+    async def preview_from_json(
+        self,
+        json_path: str | Path,
+        filename: str = "",
+    ) -> dict[str, Any]:
+        """Analyse un fichier JSON structuré à blanc pour prévisualisation admin."""
+        path = Path(json_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Le fichier JSON d'ingestion est introuvable : {path}")
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, list):
+            raise ValueError("Le fichier JSON doit contenir une liste d'articles.")
+        structures_seen: set[str] = set()
+        samples: list[dict[str, Any]] = []
+        for art in raw:
+            if not isinstance(art, dict):
+                continue
+            hier = art.get("hierarchy") or {}
+            hier_path = str(hier.get("path") or "")
+            if hier_path:
+                structures_seen.add(hier_path)
+            if len(samples) < 5:
+                samples.append(
+                    {
+                        "article_number": str(art.get("article_number") or ""),
+                        "title": art.get("title"),
+                        "excerpt": str(art.get("full_content") or art.get("content") or "")[:360],
+                        "hierarchy_path": hier_path,
+                    }
+                )
+        stem = Path(filename or path.name).stem.replace("_", " ").replace("-", " ").strip()
+        return {
+            "source_format": "json",
+            "detected_code_name": stem.title() if stem else "Code du numérique",
+            "detected_official_reference": "Loi N° 2017-20 modifiée 2020-35",
+            "detected_promulgation_date": None,
+            "page_count": 0,
+            "used_ocr": False,
+            "total_articles": len(raw),
+            "total_structures": len(structures_seen),
+            "warnings": [],
+            "sample_articles": samples,
+        }
+
+    async def ingest_from_pdf(
+        self,
+        session: AsyncSession,
+        pdf_path: str | Path,
+        filename: str = "",
+        code_name: str | None = None,
+        official_reference: str | None = None,
+        promulgation_date: date | None = None,
+        effective_date: date | None = None,
+        notes: str | None = None,
+        batch_size: int = 50,
+        compute_embeddings: bool = False,
+        is_active: bool = True,
+        replace_same_code: bool = True,
+        target_law_version_id: uuid.UUID | None = None,
+    ) -> IngestionReport:
+        """Extrait, découpe et ingère une loi directement depuis son PDF officiel."""
+        extraction = await extract_text_from_pdf(pdf_path, gemini_client=self.gemini_client)
+        parsed = parse_benin_law_text(
+            extraction.text,
+            filename=filename or Path(pdf_path).name,
+            initial_warnings=extraction.warnings,
+        )
+        if not parsed.articles:
+            raise ValueError(
+                "Aucun article juridique structuré ('Article 1er :', 'Article 2 :', etc.) n'a pu être extrait de ce PDF."
+            )
+
+        resolved_code_name = (code_name or "").strip() or parsed.detected_code_name
+        resolved_ref = (official_reference or "").strip() or parsed.detected_official_reference
+        resolved_promulgation = promulgation_date or parsed.detected_promulgation_date
+
+        articles_to_ingest = parsed.articles
+        if target_law_version_id is not None:
+            # Mode loi modificative : marquer chaque article importé avec sa source d'amendement
+            amend_note = f"Modifié par {resolved_ref}"
+            articles_to_ingest = [
+                {**art, "amendment_notes": amend_note} for art in parsed.articles
+            ]
+
+        report = await self.ingest_articles(
+            session=session,
+            articles_data=articles_to_ingest,
+            code_name=resolved_code_name,
+            official_reference=resolved_ref,
+            promulgation_date=resolved_promulgation,
+            effective_date=effective_date,
+            notes=notes,
+            batch_size=batch_size,
+            compute_embeddings=compute_embeddings,
+            is_active=is_active,
+            replace_same_code=replace_same_code if target_law_version_id is None else False,
+            target_law_version_id=target_law_version_id,
+        )
+        report.used_ocr = extraction.used_ocr
+        report.warnings = parsed.warnings
+        return report
+
     async def ingest_from_json(
         self,
         session: AsyncSession,
@@ -174,36 +321,67 @@ class IngestLawUseCase:
         notes: str | None = None,
         batch_size: int = 50,
         compute_embeddings: bool = True,
+        is_active: bool = True,
+        replace_same_code: bool = False,
+        target_law_version_id: uuid.UUID | None = None,
     ) -> IngestionReport:
         """Ingère les articles et leur arborescence hiérarchique avec idempotence totale."""
         # 1. Résolution ou création idempotente de LawVersion
-        stmt_version = select(LawVersion).where(LawVersion.official_reference == official_reference)
-        res_version = await session.execute(stmt_version)
-        law_version = res_version.scalars().first()
-
-        if law_version is None:
-            law_version = LawVersion(
-                code_name=code_name,
-                official_reference=official_reference,
-                promulgation_date=promulgation_date,
-                effective_date=effective_date,
-                is_active=True,
-                notes=notes,
-            )
-            session.add(law_version)
-            await session.flush()
-            logger.info(f"Nouvelle LawVersion créée : {official_reference} (ID: {law_version.id})")
-        else:
-            law_version.code_name = code_name
-            law_version.is_active = True
-            if promulgation_date is not None:
-                law_version.promulgation_date = promulgation_date
-            if effective_date is not None:
-                law_version.effective_date = effective_date
+        if target_law_version_id is not None:
+            stmt_version = select(LawVersion).where(LawVersion.id == target_law_version_id)
+            res_version = await session.execute(stmt_version)
+            law_version = res_version.scalars().first()
+            if law_version is None:
+                raise ValueError(f"Version de loi cible introuvable : {target_law_version_id}")
             if notes is not None:
                 law_version.notes = notes
             await session.flush()
-            logger.info(f"LawVersion existante mise à jour : {official_reference} (ID: {law_version.id})")
+            logger.info(
+                f"Amendement appliqué sur la LawVersion existante : {law_version.official_reference} (ID: {law_version.id})"
+            )
+        else:
+            stmt_version = select(LawVersion).where(LawVersion.official_reference == official_reference)
+            res_version = await session.execute(stmt_version)
+            law_version = res_version.scalars().first()
+
+            if law_version is None:
+                law_version = LawVersion(
+                    code_name=code_name,
+                    official_reference=official_reference,
+                    promulgation_date=promulgation_date,
+                    effective_date=effective_date,
+                    is_active=is_active,
+                    notes=notes,
+                )
+                session.add(law_version)
+                await session.flush()
+                logger.info(f"Nouvelle LawVersion créée : {official_reference} (ID: {law_version.id})")
+            else:
+                law_version.code_name = code_name
+                law_version.is_active = is_active
+                if promulgation_date is not None:
+                    law_version.promulgation_date = promulgation_date
+                if effective_date is not None:
+                    law_version.effective_date = effective_date
+                if notes is not None:
+                    law_version.notes = notes
+                await session.flush()
+                logger.info(f"LawVersion existante mise à jour : {official_reference} (ID: {law_version.id})")
+
+            if replace_same_code and is_active:
+                stmt_others = select(LawVersion).where(
+                    LawVersion.code_name == code_name,
+                    LawVersion.id != law_version.id,
+                    LawVersion.is_active.is_(True),
+                )
+                res_others = await session.execute(stmt_others)
+                for other_ver in res_others.scalars().all():
+                    other_ver.is_active = False
+                    logger.info(
+                        f"Ancienne version désactivée (remplacée par {official_reference}) : "
+                        f"{other_ver.official_reference}"
+                    )
+                await session.flush()
 
         # 2. Préchargement des structures existantes pour idempotence
         stmt_structs = select(LegalStructure).where(LegalStructure.law_version_id == law_version.id)
@@ -296,6 +474,9 @@ class IngestLawUseCase:
 
             if art_number in articles_cache:
                 article = articles_cache[art_number]
+                content_changed = (
+                    article.title != art_title or article.full_content != art_content
+                )
                 article.title = art_title
                 article.full_content = art_content
                 article.structure_id = structure_id
@@ -303,6 +484,12 @@ class IngestLawUseCase:
                 article.search_vector = search_vector_expr
                 if art_amendment_notes:
                     article.amendment_notes = art_amendment_notes
+                if content_changed and article.id in embeddings_cache:
+                    # Invalider l'ancien embedding afin qu'il soit recalculé sur le nouveau texte
+                    await session.execute(
+                        delete(ArticleEmbedding).where(ArticleEmbedding.article_id == article.id)
+                    )
+                    embeddings_cache.pop(article.id, None)
                 updated_articles_count += 1
             else:
                 article = LegalArticle(
@@ -368,6 +555,62 @@ class IngestLawUseCase:
             f"({report.created_structures} créées), {report.embeddings_computed} nouveaux embeddings."
         )
         return report
+
+    async def compute_missing_embeddings(
+        self,
+        session: AsyncSession,
+        law_version_id: uuid.UUID,
+        batch_size: int = 25,
+    ) -> int:
+        """Calcule les embeddings vectoriels manquants pour une LawVersion (idempotent par lots)."""
+        embedding_model_name = get_settings().GEMINI_EMBEDDING_MODEL
+        stmt_articles = select(LegalArticle).where(
+            LegalArticle.law_version_id == law_version_id,
+            LegalArticle.is_in_force.is_(True),
+        )
+        res_articles = await session.execute(stmt_articles)
+        articles = list(res_articles.scalars().all())
+        if not articles:
+            return 0
+
+        article_ids = [a.id for a in articles]
+        stmt_existing = select(ArticleEmbedding).where(
+            ArticleEmbedding.article_id.in_(article_ids),
+            ArticleEmbedding.model_name == embedding_model_name,
+        )
+        res_existing = await session.execute(stmt_existing)
+        already_embedded = {emb.article_id for emb in res_existing.scalars().all()}
+
+        computed = 0
+        for article in articles:
+            if article.id in already_embedded:
+                continue
+            emb_text_parts = [f"Article {article.article_number}"]
+            if article.title:
+                emb_text_parts.append(f": {article.title}")
+            emb_text_parts.append(f"\n\n{article.full_content}")
+            vector = await self.gemini_client.get_embedding("".join(emb_text_parts))
+            session.add(
+                ArticleEmbedding(
+                    article_id=article.id,
+                    model_name=embedding_model_name,
+                    embedding=vector,
+                )
+            )
+            computed += 1
+            if batch_size > 0 and computed % batch_size == 0:
+                await session.flush()
+                await session.commit()
+                logger.info(
+                    "Progression embeddings pour %s : %d calculés.",
+                    law_version_id,
+                    computed,
+                )
+
+        if computed > 0:
+            await session.flush()
+            await session.commit()
+        return computed
 
     async def ingest_law_version(
         self,

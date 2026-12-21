@@ -98,6 +98,20 @@ class FakeAsyncSession:
         pass
 
     async def execute(self, stmt: Any) -> FakeQueryResult:
+        # Gestion des suppressions (ex: invalidation des embeddings obsolètes)
+        if stmt.__class__.__name__ == "Delete":
+            table = getattr(stmt, "table", None)
+            if table is not None and table.name == ArticleEmbedding.__tablename__:
+                compiled = stmt.compile()
+                params = compiled.params
+                target_id = next(iter(params.values()), None) if params else None
+                if target_id is not None:
+                    self.embeddings = [
+                        e for e in self.embeddings if e.article_id != target_id
+                    ]
+                else:
+                    self.embeddings = []
+            return FakeQueryResult([])
         # Analyse de l'entité ciblée par l'expression select
         if hasattr(stmt, "column_descriptions") and stmt.column_descriptions:
             entity = stmt.column_descriptions[0].get("entity")
@@ -352,10 +366,11 @@ async def test_ingest_articles_total_idempotency(
     )
 
     # 0 nouvelle création, uniquement des mises à jour !
+    # L'article 1 ayant été modifié, son embedding est invalidé et recalculé (1 seul).
     assert rep2.created_articles == 0
     assert rep2.updated_articles == 2
     assert rep2.created_structures == 0
-    assert rep2.embeddings_computed == 0
+    assert rep2.embeddings_computed == 1
 
     # Pas de doublons dans les collections
     assert len(fake_session.versions) == 1
