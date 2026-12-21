@@ -1133,6 +1133,30 @@ class AuthService:
             else None
         )
 
+    async def verify_password_reset_token(
+        self,
+        session: AsyncSession,
+        *,
+        raw_token: str,
+    ) -> tuple[AuthToken, SecuritySettings]:
+        """Vérifie qu'un jeton password_reset est actif et non expiré sans le consommer."""
+        sec = await get_security_settings(session)
+        now = utcnow_naive()
+        stmt = (
+            select(AuthToken)
+            .options(selectinload(AuthToken.user))
+            .where(
+                AuthToken.token_hash == hash_opaque_token(raw_token.strip()),
+                AuthToken.purpose == AuthTokenPurpose.PASSWORD_RESET.value,
+                AuthToken.used_at.is_(None),
+                AuthToken.expires_at > now,
+            )
+        )
+        token_row = (await session.execute(stmt)).scalar_one_or_none()
+        if token_row is None or token_row.user is None or not token_row.user.is_active:
+            raise AuthServiceError("Lien de réinitialisation invalide ou expiré.", status_code=400)
+        return token_row, sec
+
     async def confirm_password_reset(
         self,
         session: AsyncSession,

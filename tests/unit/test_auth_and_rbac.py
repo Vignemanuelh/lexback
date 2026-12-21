@@ -829,6 +829,25 @@ async def test_auth_and_admin_http_endpoints_contracts():
             )
             assert r_pr.status_code == 200
 
+        with patch(
+            "src.presentation.api.v1.auth_router.AuthService.verify_password_reset_token",
+            new_callable=AsyncMock,
+            return_value=(inv_tok, sec),
+        ):
+            r_prv = await ac.get("/api/v1/auth/password-reset/verify?token=" + "y" * 20)
+            assert r_prv.status_code == 200
+            assert r_prv.json()["valid"] is True
+            assert r_prv.json()["password_min_length"] == sec.password_min_length
+
+        reset_memory_rate_limits()
+        with patch(
+            "src.presentation.api.v1.auth_router.AuthService.verify_password_reset_token",
+            new_callable=AsyncMock,
+            side_effect=AuthServiceError("Lien de réinitialisation invalide ou expiré.", status_code=400),
+        ):
+            r_prv_bad = await ac.get("/api/v1/auth/password-reset/verify?token=" + "z" * 20)
+            assert r_prv_bad.status_code == 400
+
     # 3. Routes authentifiées /auth/me, /sessions, /admin/users, /admin/audit-logs
     app.dependency_overrides[get_current_auth] = lambda: AuthContext(
         user=sa, session=sa_sess, security_settings=sec
