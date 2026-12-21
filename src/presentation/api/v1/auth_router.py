@@ -20,6 +20,7 @@ from src.domain.schemas.auth import (
     LoginStepResponse,
     PasswordResetConfirmRequest,
     PasswordResetRequest,
+    PasswordResetVerifyResponse,
     SessionItemResponse,
     TwoFactorEnrollConfirmResponse,
     TwoFactorVerifyRequest,
@@ -304,6 +305,28 @@ async def request_password_reset(
     if dev_url:
         resp["dev_reset_url"] = dev_url
     return resp
+
+
+@router.get(
+    "/password-reset/verify",
+    response_model=PasswordResetVerifyResponse,
+    summary="Vérifie la validité d'un lien de réinitialisation avant affichage du formulaire",
+    dependencies=[Depends(rate_limit("pw_reset_verify", lambda s: s.rate_limit_invite_per_min))],
+)
+async def verify_password_reset(
+    token: str = Query(..., min_length=16, max_length=256),
+    db: AsyncSession = Depends(get_db_session),
+) -> PasswordResetVerifyResponse:
+    service = AuthService()
+    try:
+        token_row, sec = await service.verify_password_reset_token(db, raw_token=token)
+    except AuthServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return PasswordResetVerifyResponse(
+        valid=True,
+        expires_at=token_row.expires_at.isoformat(),
+        password_min_length=sec.password_min_length,
+    )
 
 
 @router.post(
