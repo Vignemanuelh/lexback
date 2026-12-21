@@ -147,6 +147,14 @@ class PasswordResetRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=255)
 
 
+class PasswordResetVerifyResponse(BaseModel):
+    """Statut public de validité d'un jeton de réinitialisation (sans divulguer l'e-mail)."""
+
+    valid: bool
+    expires_at: str
+    password_min_length: int
+
+
 class PasswordResetConfirmRequest(BaseModel):
     """Confirmation de réinitialisation de mot de passe par jeton court."""
 
